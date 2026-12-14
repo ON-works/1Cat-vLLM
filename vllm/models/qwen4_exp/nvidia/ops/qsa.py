@@ -3545,10 +3545,21 @@ def qsa_sparse_m8_w8_attention(
                 "QSA SM70 planar 4-bit decode requires float16 q and out, got "
                 f"{q.dtype}/{out.dtype}"
             )
-        if output_gate is not None and output_gate.dtype != torch.float16:
+        output_gate_view = (
+            None
+            if output_gate is None
+            else (
+                output_gate
+                if output_gate.shape == q.shape
+                else output_gate.view_as(q)
+            )
+        )
+        if output_gate_view is not None and (
+            output_gate_view.dtype != torch.float16 or output_gate_view.stride(2) != 1
+        ):
             raise ValueError(
-                "QSA SM70 planar 4-bit decode requires float16 gate, got "
-                f"{output_gate.dtype}"
+                "QSA SM70 planar 4-bit decode requires float16 gate with stride(2)==1, got "
+                f"{output_gate_view.dtype} {tuple(output_gate_view.shape)} strides={output_gate_view.stride()}"
             )
         op_name = "run_sparse_m8_w8_tq4" if is_tq4 else "run_sparse_m8_w8_nvfp4"
         nv4_op = getattr(torch.ops.vllm_sm70_qsa_device, op_name, None)
@@ -3591,7 +3602,7 @@ def qsa_sparse_m8_w8_attention(
                 query_positions,
                 sequence_lengths,
                 out,
-                output_gate,
+                output_gate_view,
                 ws[0],
                 ws[1],
                 splits,
@@ -3610,7 +3621,7 @@ def qsa_sparse_m8_w8_attention(
                 query_positions,
                 sequence_lengths,
                 out,
-                output_gate,
+                output_gate_view,
                 ws[0],
                 ws[1],
                 float(k_global_scale),
