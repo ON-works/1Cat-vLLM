@@ -3546,6 +3546,22 @@ def qsa_sparse_m8_w8_attention(
                 ),
             )
             cache[ws_key] = ws
+        output_gate_view = (
+            None
+            if output_gate is None
+            else (
+                output_gate
+                if output_gate.shape == q.shape
+                else output_gate.view_as(q)
+            )
+        )
+        if output_gate_view is not None and (
+            output_gate_view.dtype != torch.float16 or output_gate_view.stride(2) != 1
+        ):
+            raise ValueError(
+                "QSA SM70 planar NVFP4 decode requires float16 gate with stride(2)==1, got "
+                f"{output_gate_view.dtype} {tuple(output_gate_view.shape)} strides={output_gate_view.stride()}"
+            )
         retain_for_capture(cache, ws, q)
         nv4_op(
             q,
@@ -3560,7 +3576,7 @@ def qsa_sparse_m8_w8_attention(
             query_positions,
             sequence_lengths,
             out,
-            output_gate,
+            output_gate_view,
             ws[0],
             ws[1],
             float(k_global_scale),

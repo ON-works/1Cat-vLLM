@@ -486,3 +486,55 @@ def test_cuda_graph_replay_live_metadata():
     )
     max_diff = (out_graph.float() - out_eager.float()).abs().max().item()
     assert max_diff < 2e-3, f"CUDA graph replay mismatch vs eager: max_diff={max_diff}"
+
+
+
+def test_2d_output_gate_wrapper_nvfp4():
+    """Feed a flattened 2D [M, HQ*256] gate with distinct per-head values through
+    the real Python qsa_sparse_m8_w8_attention wrapper to catch stride(1)==1 bugs."""
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_m8_w8_attention
+    from vllm.v1.attention.kv_codecs import split_planar_nvfp4_kv_cache
+
+    torch.manual_seed(1234)
+    block_size, num_blocks, seq_len = 64, 4, 64
+    M, HQ = 4, 8
+    raw = torch.zeros((num_blocks, 2, block_size, 1, 144), dtype=torch.uint8, device="cuda")
+    kd, vd, ks, vs = split_planar_nvfp4_kv_cache(raw, 256)
+    k = torch.randn((seq_len, 1, 256), dtype=torch.float16, device="cuda") * 0.5
+    v = torch.randn((seq_len, 1, 256), dtype=torch.float16, device="cuda") * 0.5
+    slots = torch.arange(seq_len, dtype=torch.int64, device="cuda")
+    torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+        k, v, kd, vd, ks, vs, slots, 1.0, 1.0
+    )
+
+    q = torch.randn((M, HQ, 256), dtype=torch.float16, device="cuda") * 0.5
+    # Distinct per-head gate values: even heads -6.0 (sigmoid ~0.0025), odd heads +6.0 (~0.9975)
+    gate_3d = torch.empty((M, HQ, 256), dtype=torch.float16, device="cuda")
+    for h in range(HQ):
+        gate_3d[:, h, :] = -6.0 if (h % 2 == 0) else 6.0
+    gate_2d = gate_3d.reshape(M, HQ * 256).contiguous()
+
+    u_blocks = torch.arange(seq_len // 4, dtype=torch.int32, device="cuda").unsqueeze(0)
+    u_mask = torch.full((1, seq_len // 4), (1 << M) - 1, dtype=torch.uint8, device="cuda")
+    u_count = torch.tensor([seq_len // 4], dtype=torch.int32, device="cuda")
+    bt = torch.zeros((1, 2), dtype=torch.int32, device="cuda")
+    pos = torch.full((M,), seq_len - 1, dtype=torch.int64, device="cuda")
+    lens = torch.tensor([seq_len], dtype=torch.int32, device="cuda")
+
+    out_2d = torch.full_like(q, float("nan"))
+    out_3d = torch.full_like(q, float("nan"))
+    assert qsa_sparse_m8_w8_attention(
+        q, kd, vd, u_blocks, u_mask, u_count, bt, pos, lens, out_2d,
+        output_gate=gate_2d, k_scale_cache=ks, v_scale_cache=vs,
+    )
+    assert qsa_sparse_m8_w8_attention(
+        q, kd, vd, u_blocks, u_mask, u_count, bt, pos, lens, out_3d,
+        output_gate=gate_3d, k_scale_cache=ks, v_scale_cache=vs,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_2d).all() and torch.isfinite(out_3d).all()
+    max_diff = (out_2d.float() - out_3d.float()).abs().max().item()
+    assert max_diff == 0.0, f"2D vs 3D gate wrapper mismatch: max_diff={max_diff}"
+    # Verify even heads were actually suppressed while odd heads remained active
+    assert out_2d[:, 0::2, :].abs().mean().item() < 0.02
+    assert out_2d[:, 1::2, :].abs().mean().item() > 0.05
