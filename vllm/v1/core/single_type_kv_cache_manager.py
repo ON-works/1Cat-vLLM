@@ -552,13 +552,26 @@ class SingleTypeKVCacheManager(ABC):
 
         freed: list[KVCacheBlock] = []
         replay: list[KVCacheBlock] = []
+        # Already-cached SWA blocks can still be part of a prior turn's or
+        # sibling request's contiguous replay window. Do not prepend them to
+        # the head of the free queue (`reuse_first=True`) for immediate
+        # overwrite while the pool has ample free headroom; keep them at normal
+        # LRU priority instead so they remain evictable under pressure without
+        # punching holes in cached SWA windows when the pool is mostly free.
+        protect_cached_lru = (
+            reuse_first
+            and self.block_pool.get_num_free_blocks()
+            > max(256, self.block_pool.num_gpu_blocks // 10)
+        )
         for i in range(last_block - 1, first_block - 1, -1):
             if blocks[i] == self._null_block:
                 # If the block is already a null block, the blocks before it
                 # should also have been set to null blocks by the previous calls
                 # to this function.
                 break
-            if any(start <= i < end for start, end in hold):
+            if any(start <= i < end for start, end in hold) or (
+                protect_cached_lru and blocks[i].block_hash is not None
+            ):
                 replay.append(blocks[i])
             else:
                 freed.append(blocks[i])
