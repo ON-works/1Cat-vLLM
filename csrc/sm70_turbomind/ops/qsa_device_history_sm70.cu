@@ -4106,6 +4106,30 @@ struct Args {
   float scale_log2;
 };
 
+__device__ __forceinline__ half2 hadamard2_half2(half2 x) {
+  const half2 t = __hadd2(x, __halves2half2(__high2half(x), -__low2half(x)));
+  return __hmul2(t, __halves2half2(__float2half(1.0f), __float2half(-1.0f)));
+}
+
+__device__ __forceinline__ uint4 hadamard8_half2(uint4 r) {
+  half2 x0 = *reinterpret_cast<half2*>(&r.x);
+  half2 x1 = *reinterpret_cast<half2*>(&r.y);
+  half2 x2 = *reinterpret_cast<half2*>(&r.z);
+  half2 x3 = *reinterpret_cast<half2*>(&r.w);
+  x0 = hadamard2_half2(x0);
+  x1 = hadamard2_half2(x1);
+  x2 = hadamard2_half2(x2);
+  x3 = hadamard2_half2(x3);
+  const half2 t0 = __hadd2(x0, x1), t1 = __hsub2(x0, x1);
+  const half2 t2 = __hadd2(x2, x3), t3 = __hsub2(x2, x3);
+  const half2 u0 = __hadd2(t0, t2), u1 = __hsub2(t0, t2);
+  const half2 u2 = __hadd2(t1, t3), u3 = __hsub2(t1, t3);
+  return make_uint4(*reinterpret_cast<const unsigned*>(&u0),
+                    *reinterpret_cast<const unsigned*>(&u2),
+                    *reinterpret_cast<const unsigned*>(&u1),
+                    *reinterpret_cast<const unsigned*>(&u3));
+}
+
 __device__ __forceinline__ uint4 decode_e2m1x8_kv_u4(uint32_t packed,
                                                      uint8_t sc_code,
                                                      float gs_x256) {
@@ -4354,7 +4378,7 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
           const uint32_t pk =
               __ldg(reinterpret_cast<const uint32_t*>(dp0 + sub * a.sk_tok));
           const uint8_t sc = __ldg(sp0 + sub * a.sks_tok);
-          rk[sub] = decode_e2m1x8_kv_u4(pk, sc, a.k_gs_x256);
+          rk[sub] = hadamard8_half2(decode_e2m1x8_kv_u4(pk, sc, a.k_gs_x256));
         }
       } else {
         const half* kp0 = a.kc + static_cast<int64_t>(page) * a.sk_block +
@@ -4385,7 +4409,7 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
           const uint32_t pk =
               __ldg(reinterpret_cast<const uint32_t*>(dp0 + sub * a.sv_tok));
           const uint8_t sc = __ldg(sp0 + sub * a.svs_tok);
-          rv[sub] = decode_e2m1x8_kv_u4(pk, sc, a.v_gs_x256);
+          rv[sub] = hadamard8_half2(decode_e2m1x8_kv_u4(pk, sc, a.v_gs_x256));
         }
       } else {
         const half* vp0 = a.vc + static_cast<int64_t>(page) * a.sv_block +
@@ -4663,7 +4687,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
 
   if (active_splits == 1) {
     if (warp < nt) {
-      const float inv_l = (l_my > 0.f) ? (1.f / fmaxf(l_my, 1.0e-20f)) : 0.f;
+      const float v_mul = IsNvFp4 ? 16.0f : 1.0f;
+      const float inv_l = (l_my > 0.f) ? (v_mul / fmaxf(l_my, 1.0e-20f)) : 0.f;
       const float4 v0 = *reinterpret_cast<const float4*>(&sm.os[warp][c8]);
       const float4 v1 = *reinterpret_cast<const float4*>(&sm.os[warp][c8 + 4]);
       write_gated_out4(a, req_row0 + warp, qh, c8, v0, inv_l);
@@ -4993,8 +5018,8 @@ void run_sparse_m8_w8_nvfp4_out(
   a.num_blocks = static_cast<int>(k_data.size(0));
   a.table_width = static_cast<int>(block_table.size(1));
   a.S = eff_splits;
-  a.k_gs_x256 = static_cast<float>(k_global_scale * 256.0);
-  a.v_gs_x256 = static_cast<float>(v_global_scale * 256.0);
+  a.k_gs_x256 = static_cast<float>(k_global_scale * 256.0 / 8.0);
+  a.v_gs_x256 = static_cast<float>(v_global_scale * 256.0 / 8.0);
   a.scale_log2 = (16.0f / sqrtf(static_cast<float>(D))) * 1.4426950408889634f;
 
   const bool coop = (total_head_groups * eff_splits <= coop_cap);

@@ -188,9 +188,10 @@ class QSAIndexer(nn.Module):
         from vllm import envs as _envs
 
         _idx_fp8_env = _envs.VLLM_QSA_INDEXER_DTYPE
-        _use_fp8_indexer = _idx_fp8_env in ("fp8", "fp8_e4m3") or (
-            _idx_fp8_env == "" and cache_config.cache_dtype == "nvfp4"
-        )
+        # Keep FP8 indexer explicit opt-in: SM70 shared-key decode indexer requires
+        # FP16 compressed keys (qsa_shared_key.py), and auto-enabling FP8 under
+        # nvfp4 forces the slow/broken Triton FP8 fallback (0/3 needle recall).
+        _use_fp8_indexer = _idx_fp8_env in ("fp8", "fp8_e4m3")
         self.indexer_cache_dtype = (
             torch.float8_e4m3fn if _use_fp8_indexer else vllm_config.model_config.dtype
         )
@@ -367,7 +368,6 @@ class QSAIndexer(nn.Module):
                 q.reshape(-1, self.index_head_dim),
                 self.q_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
-                q.reshape(-1, self.index_head_dim),
             ).reshape_as(q)
             q = apply_qsa_rope(self.rotary_emb, positions, q)
 
@@ -397,7 +397,6 @@ class QSAIndexer(nn.Module):
                 pooled.reshape(-1, self.index_head_dim),
                 self.k_layernorm.weight,
                 self.k_layernorm.variance_epsilon,
-                pooled.reshape(-1, self.index_head_dim),
             ).reshape(-1, 1, self.index_head_dim)
             if getattr(self.rotary_emb, "mrope_section", None):
                 first_positions = first_positions.transpose(0, 1)
@@ -618,7 +617,6 @@ class QSAIndexer(nn.Module):
                 q.reshape(-1, self.index_head_dim),
                 self.q_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
-                q.reshape(-1, self.index_head_dim),
             ).reshape_as(q)
             q = apply_qsa_rope(self.rotary_emb, positions, q)
 
@@ -648,7 +646,6 @@ class QSAIndexer(nn.Module):
                 pooled.reshape(-1, self.index_head_dim),
                 self.k_layernorm.weight,
                 self.k_layernorm.variance_epsilon,
-                pooled.reshape(-1, self.index_head_dim),
             ).reshape(-1, 1, self.index_head_dim)
             if getattr(self.rotary_emb, "mrope_section", None):
                 first_positions = first_positions.transpose(0, 1)

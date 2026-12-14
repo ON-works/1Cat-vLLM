@@ -160,6 +160,23 @@ def _flash_v100_page4_device_supported(device_index: int) -> bool:
     return False
 
 
+@triton.jit
+def _e4m3_codes_to_fp16(codes):
+    """Decode E4M3 indexer codes to FP16 without hardware FP8 support."""
+    raw = codes.to(tl.int32)
+    sign = (raw >> 7) & 1
+    mag = raw & 0x7F
+    exp = mag >> 3
+    mant = mag & 0x7
+    normal = tl.math.exp2((exp - 7).to(tl.float32)) * (
+        1.0 + mant.to(tl.float32) * 0.125
+    )
+    value = tl.where(exp == 0, mant.to(tl.float32) * 0.001953125, normal)
+    value = tl.where(mag == 0x7F, 0.0, value)
+    value = tl.where(sign == 1, -value, value)
+    return value.to(tl.float16)
+
+
 @triton.jit(
     do_not_specialize=["num_requests"],
     do_not_specialize_on_alignment=[
