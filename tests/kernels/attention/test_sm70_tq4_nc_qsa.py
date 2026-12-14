@@ -711,6 +711,83 @@ def test_prefill_fp16_staging_vs_decode_fp32_cancellation_and_coherent_q():
     assert pf_err.max().item() < 0.20 and dec_err.max().item() < 0.20
 
 
+def test_2d_output_gate_wrapper_both_codecs():
+    """Feed a flattened 2D [M, HQ*256] gate with distinct per-head values through
+    the real Python qsa_sparse_m8_w8_attention wrapper for BOTH tq4_nc and nvfp4."""
+    _require_sm70_ops()
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_m8_w8_attention
+    from vllm.v1.attention.kv_codecs import split_planar_nvfp4_kv_cache
+
+    torch.manual_seed(1234)
+    block_size, num_blocks, seq_len = 64, 4, 64
+    M, HQ = 4, 8
+    k = torch.randn((seq_len, 1, 256), dtype=torch.float16, device="cuda") * 0.5
+    v = torch.randn((seq_len, 1, 256), dtype=torch.float16, device="cuda") * 0.5
+    slots = torch.arange(seq_len, dtype=torch.int64, device="cuda")
+    q = torch.randn((M, HQ, 256), dtype=torch.float16, device="cuda") * 0.5
+
+    # Distinct per-head gate values: even heads -6.0 (~0.0025), odd heads +6.0 (~0.9975)
+    gate_3d = torch.empty((M, HQ, 256), dtype=torch.float16, device="cuda")
+    for h in range(HQ):
+        gate_3d[:, h, :] = -6.0 if (h % 2 == 0) else 6.0
+    gate_2d = gate_3d.reshape(M, HQ * 256).contiguous()
+
+    u_b, u_m, u_c, bt, pos, lens, sel_rows = _make_decode_union(
+        1, M, [seq_len], block_size, [[0]], max_u_blocks=16
+    )
+    pos.fill_(seq_len - 1)
+    sel_rows = [list(range(seq_len)) for _ in range(M)]
+
+    # 1. TQ4-NC via Python wrapper + FP32 oracle check
+    _, kd_t, vd_t, kn_t, vn_t = _alloc_tq4_cache(num_blocks, block_size, 1)
+    torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_tq4_sm70(
+        k, v, kd_t, vd_t, kn_t, vn_t, slots
+    )
+    out_t2 = torch.full_like(q, float("nan"))
+    out_t3 = torch.full_like(q, float("nan"))
+    assert qsa_sparse_m8_w8_attention(
+        q, kd_t, vd_t, u_b, u_m, u_c, bt, pos, lens, out_t2,
+        output_gate=gate_2d, k_scale_cache=kn_t, v_scale_cache=vn_t,
+        kv_cache_dtype="tq4_nc",
+    )
+    assert qsa_sparse_m8_w8_attention(
+        q, kd_t, vd_t, u_b, u_m, u_c, bt, pos, lens, out_t3,
+        output_gate=gate_3d, k_scale_cache=kn_t, v_scale_cache=vn_t,
+        kv_cache_dtype="tq4_nc",
+    )
+    torch.cuda.synchronize()
+    assert (out_t2.float() - out_t3.float()).abs().max().item() == 0.0
+    k_rec = torch.stack([_ref_decode_tq4_bytes(kd_t[0, t, 0], kn_t[0, t, 0]) for t in range(seq_len)])
+    v_rec = torch.stack([_ref_decode_tq4_bytes(vd_t[0, t, 0], vn_t[0, t, 0]) for t in range(seq_len)])
+    ref = _ref_sparse_attention_fp32(q, k_rec, v_rec, sel_rows, gate_3d)
+    assert (out_t2.float() - ref).abs().max().item() < 5e-3
+    assert out_t2[:, 0::2, :].abs().mean().item() < 0.02
+    assert out_t2[:, 1::2, :].abs().mean().item() > 0.05
+
+    # 2. NVFP4 via Python wrapper
+    raw_n = torch.zeros((num_blocks, 2, block_size, 1, 144), dtype=torch.uint8, device="cuda")
+    kd_n, vd_n, ks_n, vs_n = split_planar_nvfp4_kv_cache(raw_n, 256)
+    torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+        k, v, kd_n, vd_n, ks_n, vs_n, slots, 1.0, 1.0
+    )
+    out_n2 = torch.full_like(q, float("nan"))
+    out_n3 = torch.full_like(q, float("nan"))
+    assert qsa_sparse_m8_w8_attention(
+        q, kd_n, vd_n, u_b, u_m, u_c, bt, pos, lens, out_n2,
+        output_gate=gate_2d, k_scale_cache=ks_n, v_scale_cache=vs_n,
+        kv_cache_dtype="nvfp4",
+    )
+    assert qsa_sparse_m8_w8_attention(
+        q, kd_n, vd_n, u_b, u_m, u_c, bt, pos, lens, out_n3,
+        output_gate=gate_3d, k_scale_cache=ks_n, v_scale_cache=vs_n,
+        kv_cache_dtype="nvfp4",
+    )
+    torch.cuda.synchronize()
+    assert (out_n2.float() - out_n3.float()).abs().max().item() == 0.0
+    assert out_n2[:, 0::2, :].abs().mean().item() < 0.02
+    assert out_n2[:, 1::2, :].abs().mean().item() > 0.05
+
+
 if __name__ == "__main__":
     tests = [
         ("test_encoder_oracle_and_extreme_norms", test_encoder_oracle_and_extreme_norms),
@@ -722,6 +799,7 @@ if __name__ == "__main__":
         ("prefill_G8", lambda: test_prefill_g4_g8_numerical_boundaries_and_decode_parity(8)),
         ("prefill_fp16_staging_vs_decode_fp32", test_prefill_fp16_staging_vs_decode_fp32_cancellation_and_coherent_q),
         ("cuda_graph_replay_and_spec_isolation", test_cuda_graph_replay_live_metadata_and_spec_verify_isolation),
+        ("2d_output_gate_wrapper_both_codecs", test_2d_output_gate_wrapper_both_codecs),
     ]
     for name, fn in tests:
         fn()
