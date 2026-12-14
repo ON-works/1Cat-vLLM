@@ -16991,6 +16991,9 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     }
   }
 
+  // Ensure all d_half==0 warps finish reading smem.alpha on the final loop
+  // iteration before d_half==1 overwrites smem.alpha in the epilogue.
+  __syncthreads();
   // Fold the 16.0f (2^4) V scale factor directly into the epilogue reciprocal!
   if (d_half == 1 && quad == 0 && (lane & 2) == 0) {
     smem.alpha[row0_g] = (rsum0 > 0.0f) ? (16.0f / rsum0) : 0.0f;
