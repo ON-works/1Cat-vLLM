@@ -3511,9 +3511,11 @@ def qsa_sparse_m8_w8_attention(
     v_scale_cache: torch.Tensor | None = None,
     k_global_scale: float = 1.0,
     v_global_scale: float = 1.0,
+    kv_cache_dtype: str = "auto",
 ) -> bool:
     if (
-        k_scale_cache is not None
+        kv_cache_dtype in ("nvfp4", "tq4_nc")
+        and k_scale_cache is not None
         and v_scale_cache is not None
         and k_cache.dtype == torch.uint8
         and k_cache.shape[-1] == 128
@@ -3521,7 +3523,33 @@ def qsa_sparse_m8_w8_attention(
         import importlib
 
         importlib.import_module("vllm._sm70_qsa_device_C")
-        is_tq4 = k_scale_cache.dtype == torch.float16
+        is_tq4 = kv_cache_dtype == "tq4_nc"
+        if is_tq4 and (
+            k_scale_cache.dtype != torch.float16
+            or v_scale_cache.dtype != torch.float16
+        ):
+            raise ValueError(
+                "QSA TQ4-NC decode requires float16 norm caches, got "
+                f"{k_scale_cache.dtype}/{v_scale_cache.dtype}"
+            )
+        if (not is_tq4) and (
+            k_scale_cache.dtype != torch.uint8
+            or v_scale_cache.dtype != torch.uint8
+        ):
+            raise ValueError(
+                "QSA NVFP4 decode requires uint8 scale caches, got "
+                f"{k_scale_cache.dtype}/{v_scale_cache.dtype}"
+            )
+        if q.dtype != torch.float16 or out.dtype != torch.float16:
+            raise ValueError(
+                "QSA SM70 planar 4-bit decode requires float16 q and out, got "
+                f"{q.dtype}/{out.dtype}"
+            )
+        if output_gate is not None and output_gate.dtype != torch.float16:
+            raise ValueError(
+                "QSA SM70 planar 4-bit decode requires float16 gate, got "
+                f"{output_gate.dtype}"
+            )
         op_name = "run_sparse_m8_w8_tq4" if is_tq4 else "run_sparse_m8_w8_nvfp4"
         nv4_op = getattr(torch.ops.vllm_sm70_qsa_device, op_name, None)
         if nv4_op is None:

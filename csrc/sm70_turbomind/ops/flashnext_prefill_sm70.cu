@@ -17082,6 +17082,9 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     }
   }
 
+  // Ensure all d_half==0 warps finish reading smem.alpha (and smem.Q if IsTq4)
+  // on the final loop iteration before d_half==1 overwrites smem.alpha.
+  __syncthreads();
   // Fold the V scale factor (16.0f for NVFP4, 1.0f for TQ4) into the epilogue reciprocal!
   constexpr float kVScale = IsTq4 ? 1.0f : 16.0f;
   if (d_half == 1 && quad == 0 && (lane & 2) == 0) {
@@ -17272,10 +17275,29 @@ void qsa_sparse_page4_fwd_d256_tq4_sm70_out(
               q.dim() == 3 && q.size(2) == 256);
   TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kHalf &&
               out.is_contiguous() && out.sizes() == q.sizes());
-  TORCH_CHECK(k_data.dtype() == torch::kUInt8 &&
-              v_data.dtype() == torch::kUInt8 && k_data.dim() == 4 &&
-              k_data.size(3) == 128 && k_norm.dtype() == torch::kHalf &&
-              v_norm.dtype() == torch::kHalf);
+  TORCH_CHECK(k_data.is_cuda() && v_data.is_cuda() && k_norm.is_cuda() &&
+                  v_norm.is_cuda() && k_data.device() == q.device() &&
+                  v_data.device() == q.device() &&
+                  k_norm.device() == q.device() &&
+                  v_norm.device() == q.device() &&
+                  k_data.dtype() == torch::kUInt8 &&
+                  v_data.dtype() == torch::kUInt8 && k_data.dim() == 4 &&
+                  v_data.dim() == 4 && k_data.sizes() == v_data.sizes() &&
+                  k_data.size(3) == 128 && k_data.stride(3) == 1 &&
+                  v_data.stride(3) == 1 && k_norm.dtype() == torch::kHalf &&
+                  v_norm.dtype() == torch::kHalf && k_norm.dim() == 3 &&
+                  v_norm.dim() == 3 && k_norm.sizes() == v_norm.sizes() &&
+                  k_norm.size(0) == k_data.size(0) &&
+                  k_norm.size(1) == k_data.size(1) &&
+                  k_norm.size(2) == k_data.size(2),
+              "qsa_sparse_page4_fwd_d256_tq4_sm70 requires matching CUDA TQ4-NC KV views");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(k_data.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(v_data.data_ptr()) % 16 == 0 &&
+                  (k_data.stride(0) % 16) == 0 &&
+                  (k_data.stride(1) % 16) == 0 &&
+                  (v_data.stride(0) % 16) == 0 &&
+                  (v_data.stride(1) % 16) == 0,
+              "qsa_sparse_page4_fwd_d256_tq4_sm70 requires 16-byte aligned K/V data");
   const int64_t M = q.size(0);
   const int64_t num_groups = group_pages.size(0);
   const int64_t q_group = M / num_groups;
@@ -17300,13 +17322,19 @@ void qsa_sparse_page4_fwd_d256_tq4_sm70_out(
     constexpr size_t smem_bytes = sizeof(SmemQsaPage4Bn64<kG>);
     static bool attr_set[16] = {};
     if (cur_dev >= 0 && cur_dev < 16 && !attr_set[cur_dev]) {
-      cudaFuncSetAttribute(
+      cudaError_t err = cudaFuncSetAttribute(
           qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<kG, false, true>,
           cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-      cudaFuncSetAttribute(
+      TORCH_CHECK(err == cudaSuccess,
+                  "cudaFuncSetAttribute(tq4 prefill smem) failed: ",
+                  cudaGetErrorString(err));
+      err = cudaFuncSetAttribute(
           qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<kG, false, true>,
           cudaFuncAttributePreferredSharedMemoryCarveout,
           cudaSharedmemCarveoutMaxShared);
+      TORCH_CHECK(err == cudaSuccess,
+                  "cudaFuncSetAttribute(tq4 prefill carveout) failed: ",
+                  cudaGetErrorString(err));
       attr_set[cur_dev] = true;
     }
     qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<kG, false, true>

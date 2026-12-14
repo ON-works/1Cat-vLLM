@@ -550,7 +550,9 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
 
         key = (kv_cache.untyped_storage().data_ptr(), kv_cache.storage_offset())
         if self._nvfp4_cache_key != key or self._nvfp4_views is None:
-            self._nvfp4_views = split_planar_tq4_kv_cache(kv_cache, self.head_size)
+            self._nvfp4_views = split_planar_tq4_kv_cache(
+                kv_cache, self.head_size, layout="N2BHD"
+            )
             self._nvfp4_cache_key = key
         return self._nvfp4_views
 
@@ -816,6 +818,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 v_scale_cache=v_scale_cache,
                 k_global_scale=float(getattr(layer, "_k_scale_float", 1.0)),
                 v_global_scale=float(getattr(layer, "_v_scale_float", 1.0)),
+                kv_cache_dtype=self.kv_cache_dtype,
             ):
                 raise RuntimeError(
                     "SM70 QSA block-union sparse attention rejected an admitted batch"

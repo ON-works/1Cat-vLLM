@@ -3429,14 +3429,54 @@ void quantize_cache_planar_tq4_sm70_out(
   const c10::cuda::CUDAGuard guard(key.device());
   const int num_tokens = static_cast<int>(slot_mapping.size(0));
   if (num_tokens <= 0) return;
+  TORCH_CHECK(key.is_cuda() && value.is_cuda() && key_data.is_cuda() &&
+                  val_data.is_cuda() && k_norm_cache.is_cuda() &&
+                  v_norm_cache.is_cuda() && slot_mapping.is_cuda() &&
+                  value.device() == key.device() &&
+                  key_data.device() == key.device() &&
+                  val_data.device() == key.device() &&
+                  k_norm_cache.device() == key.device() &&
+                  v_norm_cache.device() == key.device() &&
+                  slot_mapping.device() == key.device(),
+              "quantize_cache_planar_tq4_sm70 requires all tensors on same CUDA device");
+  TORCH_CHECK(key.dim() == 3 && value.dim() == 3 &&
+                  key.sizes() == value.sizes() && key.size(0) >= num_tokens &&
+                  key.dtype() == torch::kHalf && value.dtype() == torch::kHalf &&
+                  key.size(2) == 256 && key.stride(2) == 1 &&
+                  value.stride(2) == 1,
+              "quantize_cache_planar_tq4_sm70 requires FP16 K/V [>=T, H, 256] with stride(2)==1");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(key.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(value.data_ptr()) % 16 == 0 &&
+                  (key.stride(0) % 8) == 0 && (key.stride(1) % 8) == 0 &&
+                  (value.stride(0) % 8) == 0 && (value.stride(1) % 8) == 0,
+              "quantize_cache_planar_tq4_sm70 requires 16-byte aligned K/V pointers and strides");
+  TORCH_CHECK(key_data.dim() == 4 && val_data.dim() == 4 &&
+                  key_data.dtype() == torch::kUInt8 &&
+                  val_data.dtype() == torch::kUInt8 &&
+                  key_data.sizes() == val_data.sizes() &&
+                  key_data.strides() == val_data.strides() &&
+                  key_data.size(2) == key.size(1) && key_data.size(3) == 128 &&
+                  key_data.stride(3) == 1 &&
+                  reinterpret_cast<uintptr_t>(key_data.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(val_data.data_ptr()) % 16 == 0 &&
+                  (key_data.stride(0) % 16) == 0 &&
+                  (key_data.stride(1) % 16) == 0 &&
+                  (key_data.stride(2) % 16) == 0,
+              "quantize_cache_planar_tq4_sm70 requires matching 16B-aligned uint8 key/val_data");
+  TORCH_CHECK(k_norm_cache.dim() == 3 && v_norm_cache.dim() == 3 &&
+                  k_norm_cache.dtype() == torch::kHalf &&
+                  v_norm_cache.dtype() == torch::kHalf &&
+                  k_norm_cache.sizes() == v_norm_cache.sizes() &&
+                  k_norm_cache.strides() == v_norm_cache.strides() &&
+                  k_norm_cache.size(0) == key_data.size(0) &&
+                  k_norm_cache.size(1) == key_data.size(1) &&
+                  k_norm_cache.size(2) == key_data.size(2),
+              "quantize_cache_planar_tq4_sm70 requires matching FP16 k/v_norm_cache layouts");
+  TORCH_CHECK(slot_mapping.dim() == 1 && slot_mapping.is_contiguous() &&
+                  (slot_mapping.scalar_type() == at::kLong ||
+                   slot_mapping.scalar_type() == at::kInt),
+              "quantize_cache_planar_tq4_sm70 requires contiguous 1D int32/int64 slot_mapping");
   const int num_kv_heads = static_cast<int>(key.size(1));
-  TORCH_CHECK(key.is_cuda() && value.is_cuda() &&
-              key.dtype() == torch::kHalf && value.dtype() == torch::kHalf &&
-              key.size(2) == 256 && value.size(2) == 256 &&
-              key_data.dtype() == torch::kUInt8 && key_data.size(3) == 128 &&
-              val_data.dtype() == torch::kUInt8 && val_data.size(3) == 128 &&
-              k_norm_cache.dtype() == torch::kHalf &&
-              v_norm_cache.dtype() == torch::kHalf);
   const int total_vecs = num_tokens * num_kv_heads;
   const int grid = (total_vecs + 3) / 4;
   auto stream = at::cuda::getCurrentCUDAStream();

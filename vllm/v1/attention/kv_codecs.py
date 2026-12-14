@@ -355,13 +355,38 @@ def tq4_planar_padded_head_size(head_size: int) -> int:
 def split_planar_tq4_kv_cache(
     kv_cache: torch.Tensor,
     head_size: int,
+    layout: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return block-planar (key_data u8, value_data u8, k_norm f16, v_norm f16) views."""
     if kv_cache.ndim != 5 or kv_cache.dtype != torch.uint8:
         raise ValueError(
             f"Expected 5D uint8 TQ4-NC KV cache, got {kv_cache.dtype} {tuple(kv_cache.shape)}"
         )
-    if kv_cache.shape[1] == 2:
+    if layout is not None:
+        if layout == "N2BHD":
+            if kv_cache.shape[1] != 2:
+                raise ValueError(
+                    f"layout='N2BHD' requires shape[1]==2, got {tuple(kv_cache.shape)}"
+                )
+            num_blocks, _, block_size, num_kv_heads, padded_dim = kv_cache.shape
+            block_stride = kv_cache.stride(0)
+            kv_half_stride = kv_cache.stride(1)
+        elif layout == "2NBHD":
+            if kv_cache.shape[0] != 2:
+                raise ValueError(
+                    f"layout='2NBHD' requires shape[0]==2, got {tuple(kv_cache.shape)}"
+                )
+            _, num_blocks, block_size, num_kv_heads, padded_dim = kv_cache.shape
+            kv_half_stride = kv_cache.stride(0)
+            block_stride = kv_cache.stride(1)
+        else:
+            raise ValueError(f"Unsupported TQ4-NC layout {layout!r}; expected 'N2BHD' or '2NBHD'")
+    elif kv_cache.shape[0] == 2 and kv_cache.shape[1] == 2:
+        raise ValueError(
+            f"Ambiguous 5D TQ4-NC KV cache shape {tuple(kv_cache.shape)} with both "
+            "dim0==2 and dim1==2; pass explicit layout='N2BHD' or '2NBHD'"
+        )
+    elif kv_cache.shape[1] == 2:
         num_blocks, _, block_size, num_kv_heads, padded_dim = kv_cache.shape
         block_stride = kv_cache.stride(0)
         kv_half_stride = kv_cache.stride(1)
@@ -378,7 +403,12 @@ def split_planar_tq4_kv_cache(
         raise ValueError(f"Expected TQ4-NC carrier dim {data_dim + 2}, got {padded_dim}")
     base_off = kv_cache.storage_offset()
     payload_bytes = block_size * num_kv_heads * data_dim
-    if (base_off % 16) != 0 or (block_stride % 16) != 0 or (kv_half_stride % 16) != 0:
+    if (
+        (base_off % 16) != 0
+        or (block_stride % 16) != 0
+        or (kv_half_stride % 16) != 0
+        or (payload_bytes % 16) != 0
+    ):
         raise ValueError("TQ4-NC planar KV cache storage must be 16-byte aligned")
 
     storage = kv_cache.untyped_storage()

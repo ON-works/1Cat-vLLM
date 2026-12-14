@@ -5218,6 +5218,13 @@ void run_sparse_m8_w8_nvfp4_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+static int64_t* g_last_tq4_launch_ptr = nullptr;
+
+std::vector<int64_t> tq4_last_launch_info() {
+  if (!g_last_tq4_launch_ptr) return {0, 0, 0, 0, 0, 0};
+  return std::vector<int64_t>(g_last_tq4_launch_ptr, g_last_tq4_launch_ptr + 6);
+}
+
 void run_sparse_m8_w8_tq4_out(
     torch::Tensor q, torch::Tensor k_data, torch::Tensor v_data,
     torch::Tensor k_norm, torch::Tensor v_norm, torch::Tensor u_blocks,
@@ -5228,26 +5235,71 @@ void run_sparse_m8_w8_tq4_out(
   const c10::cuda::CUDAGuard guard(q.device());
   const int M = static_cast<int>(q.size(0));
   const int HQ = static_cast<int>(q.size(1));
-  const int B = static_cast<int>(block_table.size(0));
-  TORCH_CHECK(k_data.scalar_type() == at::kByte &&
-              v_data.scalar_type() == at::kByte && k_data.size(2) == 1 &&
-              k_data.size(3) == 128 && k_norm.scalar_type() == at::kHalf &&
-              v_norm.scalar_type() == at::kHalf);
+  const int B =
+      static_cast<int>(block_table.dim() == 2 ? block_table.size(0) : 0);
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf && q.dim() == 3 &&
+                  B >= 1 && B <= kMaxReqs && M >= B && (M % B) == 0 &&
+                  (M / B) <= 8 && HQ >= 1 && HQ <= kMaxHeads &&
+                  q.size(2) == D && q.stride(2) == 1,
+              "run_sparse_m8_w8_tq4 requires FP16 Q [B*M_req, 1..32, 256], B=1..8");
+  TORCH_CHECK(out.is_cuda() && out.device() == q.device() &&
+                  out.scalar_type() == at::kHalf && out.sizes() == q.sizes() &&
+                  out.stride(2) == 1,
+              "run_sparse_m8_w8_tq4 requires FP16 out matching Q shape and device");
+  if (gate) {
+    TORCH_CHECK(gate->is_cuda() && gate->device() == q.device() &&
+                    gate->scalar_type() == at::kHalf &&
+                    gate->sizes() == q.sizes() && gate->stride(2) == 1,
+                "run_sparse_m8_w8_tq4 requires FP16 gate matching Q shape and device");
+  }
+  TORCH_CHECK(
+      k_data.is_cuda() && v_data.is_cuda() && k_norm.is_cuda() &&
+          v_norm.is_cuda() && k_data.device() == q.device() &&
+          v_data.device() == q.device() && k_norm.device() == q.device() &&
+          v_norm.device() == q.device() && k_data.scalar_type() == at::kByte &&
+          v_data.scalar_type() == at::kByte && k_data.dim() == 4 &&
+          v_data.dim() == 4 && k_data.sizes() == v_data.sizes() &&
+          k_data.size(2) == 1 && k_data.size(3) == 128 &&
+          (k_data.size(1) % 4) == 0 && k_data.stride(3) == 1 &&
+          v_data.stride(3) == 1 && k_norm.scalar_type() == at::kHalf &&
+          v_norm.scalar_type() == at::kHalf && k_norm.dim() == 3 &&
+          v_norm.dim() == 3 && k_norm.sizes() == v_norm.sizes() &&
+          k_norm.size(0) == k_data.size(0) &&
+          k_norm.size(1) == k_data.size(1) && k_norm.size(2) == 1,
+      "run_sparse_m8_w8_tq4 requires matching CUDA TQ4-NC planar KV and FP16 norm views");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(k_data.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(v_data.data_ptr()) % 16 == 0 &&
+                  k_data.stride(0) % 16 == 0 && k_data.stride(1) % 16 == 0 &&
+                  v_data.stride(0) % 16 == 0 && v_data.stride(1) % 16 == 0,
+              "run_sparse_m8_w8_tq4 requires 16-byte aligned K/V data buffers and strides");
+  TORCH_CHECK(splits >= 1 && splits <= 96,
+              "run_sparse_m8_w8_tq4 requires 1 <= splits <= 96");
   const int64_t u_stride =
       (u_blocks.dim() == 2) ? u_blocks.size(1) : kDefaultUnionStride;
   static int max_tq4_coop_ctas[16] = {};
   const int dev = q.device().index();
   if (dev >= 0 && dev < 16 && max_tq4_coop_ctas[dev] == 0) {
     const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true, false, false, true>,
-                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
-    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<false, false, false, true>,
-                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
-    int ctas_per_sm = 1;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+    cudaError_t err = cudaFuncSetAttribute(
+        qsa_sparse_m8_h1_tc_kernel<true, false, false, true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    TORCH_CHECK(err == cudaSuccess,
+                "cudaFuncSetAttribute(tq4 coop) failed: ",
+                cudaGetErrorString(err));
+    err = cudaFuncSetAttribute(
+        qsa_sparse_m8_h1_tc_kernel<false, false, false, true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    TORCH_CHECK(err == cudaSuccess,
+                "cudaFuncSetAttribute(tq4 non-coop) failed: ",
+                cudaGetErrorString(err));
+    int ctas_per_sm = 0;
+    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &ctas_per_sm, qsa_sparse_m8_h1_tc_kernel<true, false, false, true>, 256,
         0);
-    max_tq4_coop_ctas[dev] = std::max(1, ctas_per_sm) * sms;
+    TORCH_CHECK(err == cudaSuccess && ctas_per_sm > 0,
+                "cudaOccupancyMaxActiveBlocksPerMultiprocessor(tq4) failed: ",
+                cudaGetErrorString(err));
+    max_tq4_coop_ctas[dev] = ctas_per_sm * sms;
   }
   const int coop_cap = (dev >= 0 && dev < 16) ? max_tq4_coop_ctas[dev] : 80;
   const int total_head_groups = B * HQ;
@@ -5305,7 +5357,16 @@ void run_sparse_m8_w8_tq4_out(
   a.S = eff_splits;
   a.scale_log2 = (1.0f / sqrtf(static_cast<float>(D))) * 1.4426950408889634f;
 
+  static int64_t last_tq4_launch[6] = {};
   const bool coop = (total_head_groups * eff_splits <= coop_cap);
+  last_tq4_launch[0] = B;
+  last_tq4_launch[1] = HQ;
+  last_tq4_launch[2] = splits;
+  last_tq4_launch[3] = eff_splits;
+  last_tq4_launch[4] = coop_cap;
+  last_tq4_launch[5] = coop ? 1 : 0;
+  // Expose via file-scope pointer for test introspection
+  g_last_tq4_launch_ptr = last_tq4_launch;
   auto stream = at::cuda::getCurrentCUDAStream();
   if (coop) {
     qsa_sparse_m8_h1_tc_kernel<true, false, false, true>
@@ -6059,6 +6120,8 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
       "int splits=40) -> ()");
   m.impl("run_sparse_m8_w8_tq4", torch::kCUDA,
          &sparse_m8::run_sparse_m8_w8_tq4_out);
+  m.def("tq4_last_launch_info() -> int[]");
+  m.impl("tq4_last_launch_info", &sparse_m8::tq4_last_launch_info);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}
