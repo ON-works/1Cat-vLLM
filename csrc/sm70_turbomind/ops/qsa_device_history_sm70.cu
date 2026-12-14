@@ -4130,6 +4130,41 @@ __device__ __forceinline__ uint4 hadamard8_half2(uint4 r) {
                     *reinterpret_cast<const unsigned*>(&u3));
 }
 
+// Pre-scale by 1/8 (exact power-of-two exponent decrement in FP16) before H_8
+// so intermediate sums cannot overflow FP16 even for large Q.
+__device__ __forceinline__ uint4 hadamard8_half2_div8(uint4 r) {
+  const half2 inv8 = __float2half2_rn(0.125f);
+  half2 x0 = __hmul2(*reinterpret_cast<half2*>(&r.x), inv8);
+  half2 x1 = __hmul2(*reinterpret_cast<half2*>(&r.y), inv8);
+  half2 x2 = __hmul2(*reinterpret_cast<half2*>(&r.z), inv8);
+  half2 x3 = __hmul2(*reinterpret_cast<half2*>(&r.w), inv8);
+  return hadamard8_half2(make_uint4(*reinterpret_cast<const unsigned*>(&x0),
+                                    *reinterpret_cast<const unsigned*>(&x1),
+                                    *reinterpret_cast<const unsigned*>(&x2),
+                                    *reinterpret_cast<const unsigned*>(&x3)));
+}
+
+// Exact FP32 8-point Walsh-Hadamard transform on contiguous float4 pair (v0, v1).
+__device__ __forceinline__ void hadamard8_float4_pair(float4& v0, float4& v1) {
+  // Stage 1: pairs (0,1), (2,3), (4,5), (6,7)
+  const float a0 = v0.x + v0.y, a1 = v0.x - v0.y;
+  const float a2 = v0.z + v0.w, a3 = v0.z - v0.w;
+  const float a4 = v1.x + v1.y, a5 = v1.x - v1.y;
+  const float a6 = v1.z + v1.w, a7 = v1.z - v1.w;
+  // Stage 2: stride 2
+  const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+  const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+  // Stage 3: stride 4
+  v0.x = b0 + b4;
+  v0.y = b1 + b5;
+  v0.z = b2 + b6;
+  v0.w = b3 + b7;
+  v1.x = b0 - b4;
+  v1.y = b1 - b5;
+  v1.z = b2 - b6;
+  v1.w = b3 - b7;
+}
+
 __device__ __forceinline__ uint4 decode_e2m1x8_kv_u4(uint32_t packed,
                                                      uint8_t sc_code,
                                                      float gs_x256) {
@@ -4297,7 +4332,7 @@ struct __align__(16) SparseM8H1Smem {
 //  - grid = dim3(HQ, S, B) with HQ*S*B <= 160 -> 2 CTAs/SM @ 50% carveout
 //    (64 KB L1 + 64 KB SMEM). Co-launches all 4 heads of each request/split so
 //    heads 1..3 hit L2 on every K/V block while keeping Q 100% in registers.
-template <bool CoopMerge, bool IsNvFp4 = false>
+template <bool CoopMerge, bool IsNvFp4 = false, bool QoHadamard = false>
 __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   __shared__ SparseM8H1Smem sm;
 
@@ -4378,7 +4413,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
           const uint32_t pk =
               __ldg(reinterpret_cast<const uint32_t*>(dp0 + sub * a.sk_tok));
           const uint8_t sc = __ldg(sp0 + sub * a.sks_tok);
-          rk[sub] = hadamard8_half2(decode_e2m1x8_kv_u4(pk, sc, a.k_gs_x256));
+          const uint4 dec_k = decode_e2m1x8_kv_u4(pk, sc, a.k_gs_x256);
+          rk[sub] = QoHadamard ? dec_k : hadamard8_half2(dec_k);
         }
       } else {
         const half* kp0 = a.kc + static_cast<int64_t>(page) * a.sk_block +
@@ -4409,7 +4445,8 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
           const uint32_t pk =
               __ldg(reinterpret_cast<const uint32_t*>(dp0 + sub * a.sv_tok));
           const uint8_t sc = __ldg(sp0 + sub * a.svs_tok);
-          rv[sub] = hadamard8_half2(decode_e2m1x8_kv_u4(pk, sc, a.v_gs_x256));
+          const uint4 dec_v = decode_e2m1x8_kv_u4(pk, sc, a.v_gs_x256);
+          rv[sub] = QoHadamard ? dec_v : hadamard8_half2(dec_v);
         }
       } else {
         const half* vp0 = a.vc + static_cast<int64_t>(page) * a.sv_block +
@@ -4464,6 +4501,12 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) dst[j] = __ldg(qp + c * 8 + j);
       }
+    }
+    if constexpr (QoHadamard) {
+      q0 = hadamard8_half2_div8(q0);
+      q1 = hadamard8_half2_div8(q1);
+      q2 = hadamard8_half2_div8(q2);
+      q3 = hadamard8_half2_div8(q3);
     }
   }
   const int my_lim = (warp < nt) ? get_pos(a, req_row0 + warp) : -1;
@@ -4689,8 +4732,11 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     if (warp < nt) {
       const float v_mul = IsNvFp4 ? 16.0f : 1.0f;
       const float inv_l = (l_my > 0.f) ? (v_mul / fmaxf(l_my, 1.0e-20f)) : 0.f;
-      const float4 v0 = *reinterpret_cast<const float4*>(&sm.os[warp][c8]);
-      const float4 v1 = *reinterpret_cast<const float4*>(&sm.os[warp][c8 + 4]);
+      float4 v0 = *reinterpret_cast<const float4*>(&sm.os[warp][c8]);
+      float4 v1 = *reinterpret_cast<const float4*>(&sm.os[warp][c8 + 4]);
+      if constexpr (QoHadamard) {
+        hadamard8_float4_pair(v0, v1);
+      }
       write_gated_out4(a, req_row0 + warp, qh, c8, v0, inv_l);
       write_gated_out4(a, req_row0 + warp, qh, c8 + 4, v1, inv_l);
     }
@@ -4709,8 +4755,11 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     }
     if (l_my > 0.f) {
       const float inv_l = 1.f / fmaxf(l_my, 1.0e-20f);
-      const float4 v0 = *reinterpret_cast<const float4*>(&sm.os[warp][c8]);
-      const float4 v1 = *reinterpret_cast<const float4*>(&sm.os[warp][c8 + 4]);
+      float4 v0 = *reinterpret_cast<const float4*>(&sm.os[warp][c8]);
+      float4 v1 = *reinterpret_cast<const float4*>(&sm.os[warp][c8 + 4]);
+      if constexpr (QoHadamard) {
+        hadamard8_float4_pair(v0, v1);
+      }
       const half2 h0 = __floats2half2_rn(v0.x * inv_l, v0.y * inv_l);
       const half2 h1 = __floats2half2_rn(v0.z * inv_l, v0.w * inv_l);
       const half2 h2 = __floats2half2_rn(v1.x * inv_l, v1.y * inv_l);
@@ -5018,18 +5067,31 @@ void run_sparse_m8_w8_nvfp4_out(
   a.num_blocks = static_cast<int>(k_data.size(0));
   a.table_width = static_cast<int>(block_table.size(1));
   a.S = eff_splits;
-  a.k_gs_x256 = static_cast<float>(k_global_scale * 256.0 / 8.0);
+  const char* qo_env = std::getenv("VLLM_SM70_NVFP4_QO_HADAMARD");
+  const bool qo_had = (qo_env != nullptr && qo_env[0] == '1');
+  a.k_gs_x256 = static_cast<float>(qo_had ? (k_global_scale * 256.0)
+                                          : (k_global_scale * 256.0 / 8.0));
   a.v_gs_x256 = static_cast<float>(v_global_scale * 256.0 / 8.0);
   a.scale_log2 = (16.0f / sqrtf(static_cast<float>(D))) * 1.4426950408889634f;
 
   const bool coop = (total_head_groups * eff_splits <= coop_cap);
   auto stream = at::cuda::getCurrentCUDAStream();
-  if (coop) {
-    qsa_sparse_m8_h1_tc_kernel<true, true>
-        <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+  if (qo_had) {
+    if (coop) {
+      qsa_sparse_m8_h1_tc_kernel<true, true, true>
+          <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+    } else {
+      qsa_sparse_m8_h1_tc_kernel<false, true, true>
+          <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+    }
   } else {
-    qsa_sparse_m8_h1_tc_kernel<false, true>
-        <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+    if (coop) {
+      qsa_sparse_m8_h1_tc_kernel<true, true, false>
+          <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+    } else {
+      qsa_sparse_m8_h1_tc_kernel<false, true, false>
+          <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
