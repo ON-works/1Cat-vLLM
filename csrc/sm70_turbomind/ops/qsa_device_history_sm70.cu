@@ -5004,13 +5004,17 @@ void run_sparse_m8_w8_nvfp4_out(
   const int dev = q.device().index();
   if (dev >= 0 && dev < 16 && max_nv4_coop_ctas[dev] == 0) {
     const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true, true>,
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true, true, false>,
                          cudaFuncAttributePreferredSharedMemoryCarveout, 50);
-    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<false, true>,
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<false, true, false>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true, true, true>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<false, true, true>,
                          cudaFuncAttributePreferredSharedMemoryCarveout, 50);
     int ctas_per_sm = 1;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &ctas_per_sm, qsa_sparse_m8_h1_tc_kernel<true, true>, 256, 0);
+        &ctas_per_sm, qsa_sparse_m8_h1_tc_kernel<true, true, true>, 256, 0);
     max_nv4_coop_ctas[dev] = std::max(1, ctas_per_sm) * sms;
   }
   const int coop_cap = (dev >= 0 && dev < 16) ? max_nv4_coop_ctas[dev] : 80;

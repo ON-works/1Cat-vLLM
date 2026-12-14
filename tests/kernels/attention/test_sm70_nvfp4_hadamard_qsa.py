@@ -415,3 +415,74 @@ def test_numerical_extremes_large_q_and_tiny_scales(q_scale: float, kv_scale: fl
         out.float().flatten(), oracle.flatten(), dim=0
     ).item()
     assert cos_o > 0.999, f"Extreme scale (q={q_scale}, kv={kv_scale}) cos_sim={cos_o}"
+
+
+def test_cuda_graph_replay_live_metadata():
+    """Capture run_sparse_m8_w8_nvfp4 (QO=1) in a CUDA graph, mutate metadata in-place, and verify replay matches eager."""
+    import os
+
+    os.environ["VLLM_SM70_NVFP4_QO_HADAMARD"] = "1"
+    torch.manual_seed(314)
+    device = "cuda:0"
+    num_blocks, block_size, num_kv_heads, head_dim = 8, 64, 1, 256
+    seq_len = 256
+    k = torch.randn(seq_len, num_kv_heads, head_dim, device=device, dtype=torch.float16) * 0.5
+    v = torch.randn(seq_len, num_kv_heads, head_dim, device=device, dtype=torch.float16) * 0.5
+    _, kd, vd, ks, vs = _alloc_nvfp4_cache(num_blocks, block_size, num_kv_heads, head_dim, device)
+    perm = [6, 1, 4, 2, 7, 0, 5, 3]
+    block_table = torch.tensor([perm], device=device, dtype=torch.int32)
+    slots = torch.tensor(
+        [perm[t // block_size] * block_size + (t % block_size) for t in range(seq_len)],
+        device=device,
+        dtype=torch.int64,
+    )
+    torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+        k, v, kd, vd, ks, vs, slots, 1.0, 1.0
+    )
+
+    q = torch.randn(8, 8, head_dim, device=device, dtype=torch.float16) * 0.5
+    u_blocks = torch.arange(32, device=device, dtype=torch.int32).unsqueeze(0).contiguous()
+    u_mask = torch.full((1, 32), 0xFF, device=device, dtype=torch.uint8)
+    u_count = torch.tensor([16], device=device, dtype=torch.int32)
+    q_pos = torch.full((8,), 63, device=device, dtype=torch.int32)
+    seq_lens = torch.tensor([64], device=device, dtype=torch.int32)
+    out = torch.zeros_like(q)
+    ws_o = torch.empty((1, 8, 8, 8, head_dim), device=device, dtype=torch.float32)
+    ws_ml = torch.empty((1, 8, 8, 8, 2), device=device, dtype=torch.float32)
+
+    # Warmup on side stream before CUDA graph capture
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(3):
+            torch.ops.vllm_sm70_qsa_device.run_sparse_m8_w8_nvfp4(
+                q, kd, vd, ks, vs, u_blocks, u_mask, u_count, block_table,
+                q_pos, seq_lens, out, None, ws_o, ws_ml, 1.0, 1.0, 8,
+            )
+    torch.cuda.current_stream().wait_stream(s)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        torch.ops.vllm_sm70_qsa_device.run_sparse_m8_w8_nvfp4(
+            q, kd, vd, ks, vs, u_blocks, u_mask, u_count, block_table,
+            q_pos, seq_lens, out, None, ws_o, ws_ml, 1.0, 1.0, 8,
+        )
+
+    # Mutate q, u_blocks, u_count, q_pos, seq_lens IN-PLACE to different pages & seq_len!
+    q.copy_(torch.randn_like(q) * 0.6)
+    u_blocks[0, :24].copy_(torch.arange(32, 56, device=device, dtype=torch.int32))
+    u_count.fill_(24)
+    q_pos.fill_(223)
+    seq_lens.fill_(224)
+    out.zero_()
+
+    g.replay()
+    torch.cuda.synchronize()
+    out_graph = out.clone()
+
+    out_eager = _run_decode_nvfp4(
+        q, kd, vd, ks, vs, u_blocks, u_mask, u_count, block_table,
+        q_pos, seq_lens, 1.0, 1.0, max_splits=8,
+    )
+    max_diff = (out_graph.float() - out_eager.float()).abs().max().item()
+    assert max_diff < 2e-3, f"CUDA graph replay mismatch vs eager: max_diff={max_diff}"
