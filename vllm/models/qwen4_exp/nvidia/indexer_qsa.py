@@ -235,7 +235,9 @@ class QSAIndexer(nn.Module):
         positions: torch.Tensor,
         out: torch.Tensor | None = None,
         select: bool = True,
-    ) -> torch.Tensor:
+        *,
+        allow_direct_union: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor | None, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
         """Return fixed-width request-relative token indices padded with ``-1``.
 
         ``select=False`` still writes the raw and compressed key caches but skips
@@ -246,7 +248,7 @@ class QSAIndexer(nn.Module):
         if metadata is None:
             # Preserve step-0 indices when later MTP steps reuse the buffer.
             if self.skip_topk and out is not None:
-                return out
+                return (out, None) if allow_direct_union else out
             result = torch.full(
                 (hidden_states.shape[0], self.output_width),
                 -1,
@@ -255,8 +257,8 @@ class QSAIndexer(nn.Module):
             )
             if out is not None:
                 out.copy_(result)
-                return out
-            return result
+                return (out, None) if allow_direct_union else out
+            return (result, None) if allow_direct_union else result
 
         from .ops.qsa import (
             qsa_compress_groups_with_ratio,
@@ -438,10 +440,56 @@ class QSAIndexer(nn.Module):
         if self.skip_topk or not select:
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
-            return out
+            return (out, None) if allow_direct_union else out
+
+        if allow_direct_union and not q_already_folded8:
+            nreq = int(compressed_metadata.block_table.shape[0])
+            if (
+                self.shared_key_scoring
+                and self.token_topk == 2048
+                and self.compress_ratio == 4
+                and 1 <= nreq <= 8
+                and num_tokens >= nreq
+                and (num_tokens % nreq) == 0
+                and (num_tokens // nreq) <= 8
+            ):
+                import math
+
+                from .ops.qsa_shared_key import maybe_shared_key_topk_union
+
+                capacity_columns = (
+                    compressed_metadata.block_table.shape[1]
+                    * compressed_key_cache.shape[1]
+                )
+                bounded_columns = capacity_columns
+                if (
+                    compressed_metadata.max_seq_len is not None
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    live_bound = max(
+                        self.token_topk // self.compress_ratio,
+                        (compressed_metadata.max_seq_len + self.compress_ratio - 1)
+                        // self.compress_ratio,
+                    )
+                    bounded_columns = min(
+                        capacity_columns, ((live_bound + 3) // 4) * 4
+                    )
+                union = maybe_shared_key_topk_union(
+                    q,
+                    compressed_key_cache,
+                    compressed_metadata.block_table,
+                    compressed_metadata.token_to_req[:num_tokens],
+                    compressed_metadata.logical_positions[:num_tokens],
+                    compressed_metadata.seq_lens,
+                    self.compress_ratio,
+                    bounded_columns,
+                    math.sqrt(q.shape[2]),
+                )
+                if union is not None:
+                    return None, union
 
         # Score compressed keys, select blocks, then expand them to token indices.
-        return qsa_select_paged_tokens(
+        selected = qsa_select_paged_tokens(
             q,
             compressed_key_cache,
             compressed_metadata.block_table,
@@ -459,6 +507,7 @@ class QSAIndexer(nn.Module):
             q_already_folded8=q_already_folded8,
             indexer_k_scale=self.indexer_k_scale,
         )
+        return (selected, None) if allow_direct_union else selected
 
     def select_from_prepared_q(
         self,

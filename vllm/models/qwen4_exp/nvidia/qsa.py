@@ -2725,12 +2725,55 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         allow_direct_union=allow_direct_union,
                     )
         if not fused_dense_prep_done:
-            selected = self.indexer(
-                hidden_states,
-                positions,
-                self.topk_indices_buffer[:num_tokens],
-                select=not dense,
-            )
+            nvfp4_direct_union = False
+            if (
+                self.kv_cache_dtype == "nvfp4"
+                and not dense
+                and not self.host_kv_enabled
+                and not self.host_kv_is_draft
+                and not getattr(self, "qsa_dcp_sharded", False)
+                and self.num_kv_heads == 1
+                and self.head_dim == 256
+                and self.indexer.compress_ratio == 4
+                and self.indexer.token_topk == 2048
+                and self._round_cost_selection is None
+                and not _sm70_qwen_layer_dump_requested(self.indexer.layer_id)
+                and output.dtype == torch.float16
+                and output.stride(-1) == 1
+                and (
+                    output_gate is None
+                    or (
+                        output_gate.dtype == torch.float16
+                        and output_gate.stride(-1) == 1
+                    )
+                )
+            ):
+                nreq = int(main_metadata.block_table.shape[0])
+                max_q_len = int(getattr(main_metadata, "max_query_len", 0))
+                uniform_verify_batch = (nreq == 1 and 1 <= num_tokens <= 8) or (
+                    2 <= nreq <= 8
+                    and 2 <= max_q_len <= 8
+                    and num_tokens == max_q_len * nreq
+                )
+                nvfp4_direct_union = (
+                    uniform_verify_batch
+                    and side_metadata.seq_lens.shape[0] == nreq
+                )
+            if nvfp4_direct_union:
+                selected, block_union = self.indexer(
+                    hidden_states,
+                    positions,
+                    self.topk_indices_buffer[:num_tokens],
+                    select=True,
+                    allow_direct_union=True,
+                )
+            else:
+                selected = self.indexer(
+                    hidden_states,
+                    positions,
+                    self.topk_indices_buffer[:num_tokens],
+                    select=not dense,
+                )
         if block_union is None:
             assert selected is not None
             if selected.shape != (
