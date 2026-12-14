@@ -3521,7 +3521,9 @@ def qsa_sparse_m8_w8_attention(
         import importlib
 
         importlib.import_module("vllm._sm70_qsa_device_C")
-        nv4_op = getattr(torch.ops.vllm_sm70_qsa_device, "run_sparse_m8_w8_nvfp4", None)
+        is_tq4 = k_scale_cache.dtype == torch.float16
+        op_name = "run_sparse_m8_w8_tq4" if is_tq4 else "run_sparse_m8_w8_nvfp4"
+        nv4_op = getattr(torch.ops.vllm_sm70_qsa_device, op_name, None)
         if nv4_op is None:
             return False
         b_reqs = int(block_table.shape[0])
@@ -3547,26 +3549,46 @@ def qsa_sparse_m8_w8_attention(
             )
             cache[ws_key] = ws
         retain_for_capture(cache, ws, q)
-        nv4_op(
-            q,
-            k_cache,
-            v_cache,
-            k_scale_cache,
-            v_scale_cache,
-            u_blocks,
-            u_mask,
-            u_count,
-            block_table,
-            query_positions,
-            sequence_lengths,
-            out,
-            output_gate,
-            ws[0],
-            ws[1],
-            float(k_global_scale),
-            float(v_global_scale),
-            splits,
-        )
+        if is_tq4:
+            nv4_op(
+                q,
+                k_cache,
+                v_cache,
+                k_scale_cache,
+                v_scale_cache,
+                u_blocks,
+                u_mask,
+                u_count,
+                block_table,
+                query_positions,
+                sequence_lengths,
+                out,
+                output_gate,
+                ws[0],
+                ws[1],
+                splits,
+            )
+        else:
+            nv4_op(
+                q,
+                k_cache,
+                v_cache,
+                k_scale_cache,
+                v_scale_cache,
+                u_blocks,
+                u_mask,
+                u_count,
+                block_table,
+                query_positions,
+                sequence_lengths,
+                out,
+                output_gate,
+                ws[0],
+                ws[1],
+                float(k_global_scale),
+                float(v_global_scale),
+                splits,
+            )
         return True
     op = _get_sm70_qsa_sparse_m8_op()
     if op is None or not sm70_qsa_sparse_m8_supported(
@@ -3920,7 +3942,7 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention cache and block table must be nonempty")
     if logical_indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
-    expected_k_dim = 128 if kv_cache_dtype == "nvfp4" else q.shape[2]
+    expected_k_dim = 128 if kv_cache_dtype in ("nvfp4", "tq4_nc") else q.shape[2]
     if k_cache.shape[3] != expected_k_dim or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
@@ -3930,6 +3952,7 @@ def qsa_sparse_paged_attention(
     kv_e4m3 = kv_cache_dtype in ("fp8", "fp8_e4m3")
     kv_int8_pth = kv_cache_dtype in ("int8", "int8_per_token_head")
     kv_nvfp4 = kv_cache_dtype == "nvfp4"
+    kv_tq4 = kv_cache_dtype == "tq4_nc"
     if kv_nvfp4:
         if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
             raise ValueError("QSA NVFP4 planar K/V data must use uint8 storage")
@@ -3937,6 +3960,13 @@ def qsa_sparse_paged_attention(
             raise ValueError("QSA NVFP4 planar K/V caches require group scale views")
         if k_cache.shape[3] != 128 or k_scale_cache.shape[3] != 16:
             raise ValueError("QSA NVFP4 planar K/V requires 128B data + 16B scale")
+    elif kv_tq4:
+        if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
+            raise ValueError("QSA TQ4-NC planar K/V data must use uint8 storage")
+        if k_scale_cache is None or v_scale_cache is None:
+            raise ValueError("QSA TQ4-NC planar K/V caches require FP16 norm views")
+        if k_cache.shape[3] != 128 or k_scale_cache.dtype != torch.float16:
+            raise ValueError("QSA TQ4-NC planar K/V requires 128B data + FP16 norm")
     elif kv_e4m3:
         if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
             raise ValueError("QSA E4M3 K/V caches must use uint8 storage")
@@ -3995,7 +4025,7 @@ def qsa_sparse_paged_attention(
         return out
 
     if (
-        kv_nvfp4
+        (kv_nvfp4 or kv_tq4)
         and lse is None
         and query_positions is not None
         and sequence_lengths is not None
@@ -4007,12 +4037,15 @@ def qsa_sparse_paged_attention(
 
         kv_heads = k_cache.shape[2]
         group_heads = q.shape[1] // kv_heads
+        prefill_op_name = (
+            "qsa_sparse_page4_fwd_d256_tq4_sm70"
+            if kv_tq4
+            else "qsa_sparse_page4_fwd_d256_nvfp4_sm70"
+        )
         if (
             group_heads in (4, 8)
             and has_sm70_flashnext_prefill_ops()
-            and hasattr(
-                torch.ops.vllm_sm70_fn_prefill, "qsa_sparse_page4_fwd_d256_nvfp4_sm70"
-            )
+            and hasattr(torch.ops.vllm_sm70_fn_prefill, prefill_op_name)
             and hasattr(torch.ops.vllm_sm70_fn_prefill, "qsa_sparse_page4_plan_sm70")
         ):
             q_group = 16 if group_heads == 4 else 8
@@ -4071,20 +4104,34 @@ def qsa_sparse_paged_attention(
                 use_small_hash,
             )
             assert k_scale_cache is not None and v_scale_cache is not None
-            torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_nvfp4_sm70(
-                out_buf,
-                q_in,
-                k_cache,
-                v_cache,
-                k_scale_cache,
-                v_scale_cache,
-                pages,
-                masks,
-                g_lens,
-                float(k_scale),
-                float(v_scale),
-                float(q.shape[2] ** -0.5),
-            )
+            if kv_tq4:
+                torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_tq4_sm70(
+                    out_buf,
+                    q_in,
+                    k_cache,
+                    v_cache,
+                    k_scale_cache,
+                    v_scale_cache,
+                    pages,
+                    masks,
+                    g_lens,
+                    float(q.shape[2] ** -0.5),
+                )
+            else:
+                torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_nvfp4_sm70(
+                    out_buf,
+                    q_in,
+                    k_cache,
+                    v_cache,
+                    k_scale_cache,
+                    v_scale_cache,
+                    pages,
+                    masks,
+                    g_lens,
+                    float(k_scale),
+                    float(v_scale),
+                    float(q.shape[2] ** -0.5),
+                )
             if pad_m != m_orig:
                 out.copy_(out_buf[:m_orig])
             if output_gate_view is not None:

@@ -3293,6 +3293,169 @@ void quantize_cache_planar_nvfp4_sm70_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// ============================================================================
+// TurboQuant 4-bit + H_256 + Writer-Baked Norm Correction (TQ4-NC, 130 B/head)
+// ============================================================================
+__device__ __forceinline__ void hadamard256_float_warp(float (&v)[8],
+                                                       int lane) {
+  hadamard8_float(v);
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float peer = __shfl_xor_sync(0xffffffffu, v[j], mask);
+      v[j] = hi ? (peer - v[j]) : (v[j] + peer);
+    }
+  }
+}
+
+__device__ __forceinline__ uint32_t
+pack_fp32x8_to_tq4_sm70(const float (&vals)[8], float& sum_c2_out) {
+  // Exact symmetric N(0,1) 16-level Lloyd-Max magnitudes (8 positive + sign bit).
+  constexpr float kC[8] = {0.128428f, 0.388138f, 0.656880f, 0.942448f,
+                           1.256258f, 1.617882f, 2.068447f, 2.730922f};
+  uint32_t packed = 0u;
+  float c2 = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float x = vals[i];
+    const uint32_t sign = (__float_as_uint(x) >> 28) & 0x8u;
+    const float ax = fabsf(x);
+    uint32_t mag;
+    if (ax < 1.099353f) {
+      if (ax < 0.522509f) {
+        mag = (ax < 0.258283f) ? 0u : 1u;
+      } else {
+        mag = (ax < 0.799664f) ? 2u : 3u;
+      }
+    } else {
+      if (ax < 1.843164f) {
+        mag = (ax < 1.437070f) ? 4u : 5u;
+      } else {
+        mag = (ax < 2.399685f) ? 6u : 7u;
+      }
+    }
+    const float cm = kC[mag];
+    c2 = fmaf(cm, cm, c2);
+    const uint32_t nib = sign | mag;
+    const int shift = ((i >> 1) * 4) + ((i & 1) * 16);
+    packed |= (nib << shift);
+  }
+  sum_c2_out = c2;
+  return packed;
+}
+
+__global__ __launch_bounds__(128, 4) void quantize_cache_planar_tq4_sm70_kernel(
+    const half* __restrict__ key, const half* __restrict__ value,
+    uint8_t* __restrict__ key_data, uint8_t* __restrict__ val_data,
+    half* __restrict__ k_norm_cache, half* __restrict__ v_norm_cache,
+    const int64_t* __restrict__ slots_i64,
+    const int32_t* __restrict__ slots_i32, int64_t k_st0, int64_t k_st1,
+    int64_t v_st0, int64_t v_st1, int64_t data_sb, int64_t data_st,
+    int64_t data_sh, int64_t norm_sb, int64_t norm_st, int64_t norm_sh,
+    int num_tokens, int num_kv_heads, int block_size) {
+  const int warp_in_blk = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int vec_id = blockIdx.x * 4 + warp_in_blk;
+  const int total_vecs = num_tokens * num_kv_heads;
+  if (vec_id >= total_vecs) return;
+
+  const int tok = vec_id / num_kv_heads;
+  const int h = vec_id % num_kv_heads;
+  const int64_t slot =
+      slots_i64 ? slots_i64[tok] : static_cast<int64_t>(slots_i32[tok]);
+  if (slot < 0) return;
+
+  const int64_t blk = slot / block_size;
+  const int64_t off = slot % block_size;
+
+#pragma unroll
+  for (int kv = 0; kv < 2; ++kv) {
+    const half* src = (kv == 0) ? (key + tok * k_st0 + h * k_st1 + lane * 8)
+                                : (value + tok * v_st0 + h * v_st1 + lane * 8);
+    uint8_t* d_dst = ((kv == 0) ? key_data : val_data) + blk * data_sb +
+                     off * data_st + h * data_sh;
+    half* n_dst = ((kv == 0) ? k_norm_cache : v_norm_cache) + blk * norm_sb +
+                  off * norm_st + h * norm_sh;
+
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src));
+    const half* xh = reinterpret_cast<const half*>(&raw);
+    float xf[8];
+    float norm2 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float f = __half2float(xh[j]);
+      xf[j] = f;
+      norm2 = fmaf(f, f, norm2);
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      norm2 += __shfl_xor_sync(0xffffffffu, norm2, mask);
+    }
+    const float norm_x = sqrtf(norm2);
+    if (norm_x < 1.0e-8f) {
+      reinterpret_cast<uint32_t*>(d_dst)[lane] = 0u;
+      if (lane == 0) n_dst[0] = __float2half_rn(0.0f);
+      continue;
+    }
+    const float inv_norm = __fdividef(1.0f, norm_x);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      xf[j] *= inv_norm;
+    }
+    // Unnormalized H_256 on unit vector u gives exact N(0, 1) coordinate variance.
+    hadamard256_float_warp(xf, lane);
+
+    float sum_c2 = 0.0f;
+    const uint32_t packed8 = pack_fp32x8_to_tq4_sm70(xf, sum_c2);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      sum_c2 += __shfl_xor_sync(0xffffffffu, sum_c2, mask);
+    }
+    reinterpret_cast<uint32_t*>(d_dst)[lane] = packed8;
+    if (lane == 0) {
+      // Writer-baked Norm Correction: s_nc = ||x||_2 / ||u_hat||_2.
+      const float s_nc = norm_x * rsqrtf(fmaxf(sum_c2, 1.0e-12f));
+      n_dst[0] = __float2half_rn(s_nc);
+    }
+  }
+}
+
+void quantize_cache_planar_tq4_sm70_out(
+    torch::Tensor key, torch::Tensor value, torch::Tensor key_data,
+    torch::Tensor val_data, torch::Tensor k_norm_cache,
+    torch::Tensor v_norm_cache, torch::Tensor slot_mapping) {
+  const c10::cuda::CUDAGuard guard(key.device());
+  const int num_tokens = static_cast<int>(slot_mapping.size(0));
+  if (num_tokens <= 0) return;
+  const int num_kv_heads = static_cast<int>(key.size(1));
+  TORCH_CHECK(key.is_cuda() && value.is_cuda() &&
+              key.dtype() == torch::kHalf && value.dtype() == torch::kHalf &&
+              key.size(2) == 256 && value.size(2) == 256 &&
+              key_data.dtype() == torch::kUInt8 && key_data.size(3) == 128 &&
+              val_data.dtype() == torch::kUInt8 && val_data.size(3) == 128 &&
+              k_norm_cache.dtype() == torch::kHalf &&
+              v_norm_cache.dtype() == torch::kHalf);
+  const int total_vecs = num_tokens * num_kv_heads;
+  const int grid = (total_vecs + 3) / 4;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const bool is_i64 = (slot_mapping.scalar_type() == at::kLong);
+  quantize_cache_planar_tq4_sm70_kernel<<<grid, 128, 0, stream>>>(
+      reinterpret_cast<const half*>(key.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(value.data_ptr<at::Half>()),
+      key_data.data_ptr<uint8_t>(), val_data.data_ptr<uint8_t>(),
+      reinterpret_cast<half*>(k_norm_cache.data_ptr<at::Half>()),
+      reinterpret_cast<half*>(v_norm_cache.data_ptr<at::Half>()),
+      is_i64 ? slot_mapping.data_ptr<int64_t>() : nullptr,
+      is_i64 ? nullptr : slot_mapping.data_ptr<int32_t>(), key.stride(0),
+      key.stride(1), value.stride(0), value.stride(1), key_data.stride(0),
+      key_data.stride(1), key_data.stride(2), k_norm_cache.stride(0),
+      k_norm_cache.stride(1), k_norm_cache.stride(2), num_tokens, num_kv_heads,
+      static_cast<int>(key_data.size(1)));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace qpi_fused
 
 }  // namespace
@@ -3347,6 +3510,12 @@ TORCH_LIBRARY(vllm_sm70_qsa_indexer, m) {
       "float v_global_scale) -> ()");
   m.impl("quantize_cache_planar_nvfp4_sm70", torch::kCUDA,
          &qpi_fused::quantize_cache_planar_nvfp4_sm70_out);
+  m.def(
+      "quantize_cache_planar_tq4_sm70(Tensor key, Tensor value, "
+      "Tensor(a!) key_data, Tensor(b!) val_data, Tensor(c!) k_norm_cache, "
+      "Tensor(d!) v_norm_cache, Tensor slot_mapping) -> ()");
+  m.impl("quantize_cache_planar_tq4_sm70", torch::kCUDA,
+         &qpi_fused::quantize_cache_planar_tq4_sm70_out);
   m.def(
       "store_fp8_indexer_rows_sm70(Tensor(a!) dst_u8, Tensor slot_mapping, "
       "Tensor src_fp16, float inv_scale) -> ()");

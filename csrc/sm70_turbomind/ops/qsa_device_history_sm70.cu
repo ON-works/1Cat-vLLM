@@ -4100,6 +4100,8 @@ struct Args {
   const uint8_t* vd_u8;
   const uint8_t* ks_u8;
   const uint8_t* vs_u8;
+  const half* kn_f16;
+  const half* vn_f16;
   int64_t sks_block, sks_tok, svs_block, svs_tok;
   float k_gs_x256, v_gs_x256, v_out_scale;
   int M, B, M_per_req, HQ, BS, num_blocks, table_width, S;
@@ -4163,6 +4165,58 @@ __device__ __forceinline__ void hadamard8_float4_pair(float4& v0, float4& v1) {
   v1.y = b1 - b5;
   v1.z = b2 - b6;
   v1.w = b3 - b7;
+}
+
+// 1-warp (32 lanes x 8 floats = 256 dims) normalized H_256 / 16 in FP32.
+__device__ __forceinline__ void hadamard256_float4_pair_div16_warp(
+    float4& v0, float4& v1, int lane) {
+  hadamard8_float4_pair(v0, v1);
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+    const float p0 = __shfl_xor_sync(0xffffffffu, v0.x, mask);
+    const float p1 = __shfl_xor_sync(0xffffffffu, v0.y, mask);
+    const float p2 = __shfl_xor_sync(0xffffffffu, v0.z, mask);
+    const float p3 = __shfl_xor_sync(0xffffffffu, v0.w, mask);
+    const float p4 = __shfl_xor_sync(0xffffffffu, v1.x, mask);
+    const float p5 = __shfl_xor_sync(0xffffffffu, v1.y, mask);
+    const float p6 = __shfl_xor_sync(0xffffffffu, v1.z, mask);
+    const float p7 = __shfl_xor_sync(0xffffffffu, v1.w, mask);
+    v0.x = hi ? (p0 - v0.x) : (v0.x + p0);
+    v0.y = hi ? (p1 - v0.y) : (v0.y + p1);
+    v0.z = hi ? (p2 - v0.z) : (v0.z + p2);
+    v0.w = hi ? (p3 - v0.w) : (v0.w + p3);
+    v1.x = hi ? (p4 - v1.x) : (v1.x + p4);
+    v1.y = hi ? (p5 - v1.y) : (v1.y + p5);
+    v1.z = hi ? (p6 - v1.z) : (v1.z + p6);
+    v1.w = hi ? (p7 - v1.w) : (v1.w + p7);
+  }
+  constexpr float kInv16 = 0.0625f;
+  v0.x *= kInv16;
+  v0.y *= kInv16;
+  v0.z *= kInv16;
+  v0.w *= kInv16;
+  v1.x *= kInv16;
+  v1.y *= kInv16;
+  v1.z *= kInv16;
+  v1.w *= kInv16;
+}
+
+__device__ __forceinline__ uint4 decode_tq4x8_u4(uint32_t pk, half2 s_nc) {
+  static constexpr uint16_t kMag[8] = {0x301cu, 0x3636u, 0x3941u, 0x3b8au,
+                                       0x3d06u, 0x3e79u, 0x4023u, 0x4176u};
+  auto pair_h2 = [&](int p) -> uint32_t {
+    const uint32_t lo = (pk >> (p * 4)) & 0xFu;
+    const uint32_t hi = (pk >> (p * 4 + 16)) & 0xFu;
+    const uint16_t b0 = static_cast<uint16_t>(kMag[lo & 7u] | ((lo & 8u) << 12));
+    const uint16_t b1 = static_cast<uint16_t>(kMag[hi & 7u] | ((hi & 8u) << 12));
+    const uint32_t packed_h2 =
+        static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+    const half2 out_h2 =
+        __hmul2(*reinterpret_cast<const half2*>(&packed_h2), s_nc);
+    return *reinterpret_cast<const uint32_t*>(&out_h2);
+  };
+  return make_uint4(pair_h2(0), pair_h2(1), pair_h2(2), pair_h2(3));
 }
 
 __device__ __forceinline__ uint4 decode_e2m1x8_kv_u4(uint32_t packed,
@@ -4332,7 +4386,8 @@ struct __align__(16) SparseM8H1Smem {
 //  - grid = dim3(HQ, S, B) with HQ*S*B <= 160 -> 2 CTAs/SM @ 50% carveout
 //    (64 KB L1 + 64 KB SMEM). Co-launches all 4 heads of each request/split so
 //    heads 1..3 hit L2 on every K/V block while keeping Q 100% in registers.
-template <bool CoopMerge, bool IsNvFp4 = false, bool QoHadamard = false>
+template <bool CoopMerge, bool IsNvFp4 = false, bool QoHadamard = false,
+          bool IsTq4 = false>
 __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   __shared__ SparseM8H1Smem sm;
 
@@ -4401,7 +4456,19 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     if (page >= 0) {
       const int tok0 = blk * 4;
       const int off0 = pow2_bs ? (tok0 & bs_mask) : (tok0 % a.BS);
-      if constexpr (IsNvFp4) {
+      if constexpr (IsTq4) {
+        const uint8_t* dp0 = a.kd_u8 + static_cast<int64_t>(page) * a.sk_block +
+                             static_cast<int64_t>(off0) * a.sk_tok + lane * 4;
+        const half* np0 = a.kn_f16 + static_cast<int64_t>(page) * a.sks_block +
+                          static_cast<int64_t>(off0) * a.sks_tok;
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          const uint32_t pk =
+              __ldg(reinterpret_cast<const uint32_t*>(dp0 + sub * a.sk_tok));
+          const half2 sn = __half2half2(__ldg(np0 + sub * a.sks_tok));
+          rk[sub] = decode_tq4x8_u4(pk, sn);
+        }
+      } else if constexpr (IsNvFp4) {
         const uint8_t* dp0 = a.kd_u8 + static_cast<int64_t>(page) * a.sk_block +
                              static_cast<int64_t>(off0) * a.sk_tok +
                              (lane << 2);
@@ -4433,7 +4500,19 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
     if (page >= 0) {
       const int tok0 = blk * 4;
       const int off0 = pow2_bs ? (tok0 & bs_mask) : (tok0 % a.BS);
-      if constexpr (IsNvFp4) {
+      if constexpr (IsTq4) {
+        const uint8_t* dp0 = a.vd_u8 + static_cast<int64_t>(page) * a.sv_block +
+                             static_cast<int64_t>(off0) * a.sv_tok + lane * 4;
+        const half* np0 = a.vn_f16 + static_cast<int64_t>(page) * a.svs_block +
+                          static_cast<int64_t>(off0) * a.svs_tok;
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          const uint32_t pk =
+              __ldg(reinterpret_cast<const uint32_t*>(dp0 + sub * a.sv_tok));
+          const half2 sn = __half2half2(__ldg(np0 + sub * a.svs_tok));
+          rv[sub] = decode_tq4x8_u4(pk, sn);
+        }
+      } else if constexpr (IsNvFp4) {
         const uint8_t* dp0 = a.vd_u8 + static_cast<int64_t>(page) * a.sv_block +
                              static_cast<int64_t>(off0) * a.sv_tok +
                              (lane << 2);
@@ -4485,7 +4564,42 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
   //    limits, and pre-resolve tiles 1..32 into SMEM.
   uint4 q0 = make_uint4(0, 0, 0, 0), q1 = make_uint4(0, 0, 0, 0);
   uint4 q2 = make_uint4(0, 0, 0, 0), q3 = make_uint4(0, 0, 0, 0);
-  if (in_quad < nt) {
+  if constexpr (IsTq4) {
+    if (warp < nt) {
+      const half* qp_w = a.q + (req_row0 + warp) * a.sq_row + qh * a.sq_head + c8;
+      uint4 raw_q;
+      if ((reinterpret_cast<uintptr_t>(qp_w) & 15u) == 0) {
+        raw_q = __ldg(reinterpret_cast<const uint4*>(qp_w));
+      } else {
+        half* dst = reinterpret_cast<half*>(&raw_q);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = __ldg(qp_w + j);
+      }
+      const half* qh_p = reinterpret_cast<const half*>(&raw_q);
+      float4 qf0 = make_float4(__half2float(qh_p[0]), __half2float(qh_p[1]),
+                               __half2float(qh_p[2]), __half2float(qh_p[3]));
+      float4 qf1 = make_float4(__half2float(qh_p[4]), __half2float(qh_p[5]),
+                               __half2float(qh_p[6]), __half2float(qh_p[7]));
+      hadamard256_float4_pair_div16_warp(qf0, qf1, lane);
+      const half2 h0 = __floats2half2_rn(qf0.x, qf0.y);
+      const half2 h1 = __floats2half2_rn(qf0.z, qf0.w);
+      const half2 h2 = __floats2half2_rn(qf1.x, qf1.y);
+      const half2 h3 = __floats2half2_rn(qf1.z, qf1.w);
+      *reinterpret_cast<uint4*>(&sm.kvs[warp][c8]) = make_uint4(
+          *reinterpret_cast<const uint32_t*>(&h0),
+          *reinterpret_cast<const uint32_t*>(&h1),
+          *reinterpret_cast<const uint32_t*>(&h2),
+          *reinterpret_cast<const uint32_t*>(&h3));
+    }
+    __syncthreads();
+    if (in_quad < nt) {
+      q0 = *reinterpret_cast<const uint4*>(&sm.kvs[in_quad][d_off + 0]);
+      q1 = *reinterpret_cast<const uint4*>(&sm.kvs[in_quad][d_off + 8]);
+      q2 = *reinterpret_cast<const uint4*>(&sm.kvs[in_quad][d_off + 16]);
+      q3 = *reinterpret_cast<const uint4*>(&sm.kvs[in_quad][d_off + 24]);
+    }
+    __syncthreads();
+  } else if (in_quad < nt) {
     const half* qp =
         a.q + (req_row0 + in_quad) * a.sq_row + qh * a.sq_head + d_off;
     if ((reinterpret_cast<uintptr_t>(qp) & 15u) == 0) {
@@ -4734,7 +4848,9 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
       const float inv_l = (l_my > 0.f) ? (v_mul / fmaxf(l_my, 1.0e-20f)) : 0.f;
       float4 v0 = *reinterpret_cast<const float4*>(&sm.os[warp][c8]);
       float4 v1 = *reinterpret_cast<const float4*>(&sm.os[warp][c8 + 4]);
-      if constexpr (QoHadamard) {
+      if constexpr (IsTq4) {
+        hadamard256_float4_pair_div16_warp(v0, v1, lane);
+      } else if constexpr (QoHadamard) {
         hadamard8_float4_pair(v0, v1);
       }
       write_gated_out4(a, req_row0 + warp, qh, c8, v0, inv_l);
@@ -4757,7 +4873,9 @@ __global__ void __launch_bounds__(256, 2) qsa_sparse_m8_h1_tc_kernel(Args a) {
       const float inv_l = 1.f / fmaxf(l_my, 1.0e-20f);
       float4 v0 = *reinterpret_cast<const float4*>(&sm.os[warp][c8]);
       float4 v1 = *reinterpret_cast<const float4*>(&sm.os[warp][c8 + 4]);
-      if constexpr (QoHadamard) {
+      if constexpr (IsTq4) {
+        hadamard256_float4_pair_div16_warp(v0, v1, lane);
+      } else if constexpr (QoHadamard) {
         hadamard8_float4_pair(v0, v1);
       }
       const half2 h0 = __floats2half2_rn(v0.x * inv_l, v0.y * inv_l);
@@ -5096,6 +5214,105 @@ void run_sparse_m8_w8_nvfp4_out(
       qsa_sparse_m8_h1_tc_kernel<false, true, false>
           <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
     }
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void run_sparse_m8_w8_tq4_out(
+    torch::Tensor q, torch::Tensor k_data, torch::Tensor v_data,
+    torch::Tensor k_norm, torch::Tensor v_norm, torch::Tensor u_blocks,
+    torch::Tensor u_mask, torch::Tensor u_count, torch::Tensor block_table,
+    torch::Tensor positions, torch::Tensor lengths, torch::Tensor out,
+    std::optional<torch::Tensor> gate, torch::Tensor ws_o, torch::Tensor ws_ml,
+    int64_t splits) {
+  const c10::cuda::CUDAGuard guard(q.device());
+  const int M = static_cast<int>(q.size(0));
+  const int HQ = static_cast<int>(q.size(1));
+  const int B = static_cast<int>(block_table.size(0));
+  TORCH_CHECK(k_data.scalar_type() == at::kByte &&
+              v_data.scalar_type() == at::kByte && k_data.size(2) == 1 &&
+              k_data.size(3) == 128 && k_norm.scalar_type() == at::kHalf &&
+              v_norm.scalar_type() == at::kHalf);
+  const int64_t u_stride =
+      (u_blocks.dim() == 2) ? u_blocks.size(1) : kDefaultUnionStride;
+  static int max_tq4_coop_ctas[16] = {};
+  const int dev = q.device().index();
+  if (dev >= 0 && dev < 16 && max_tq4_coop_ctas[dev] == 0) {
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<true, false, false, true>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(qsa_sparse_m8_h1_tc_kernel<false, false, false, true>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    int ctas_per_sm = 1;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &ctas_per_sm, qsa_sparse_m8_h1_tc_kernel<true, false, false, true>, 256,
+        0);
+    max_tq4_coop_ctas[dev] = std::max(1, ctas_per_sm) * sms;
+  }
+  const int coop_cap = (dev >= 0 && dev < 16) ? max_tq4_coop_ctas[dev] : 80;
+  const int total_head_groups = B * HQ;
+  const int eff_splits =
+      (total_head_groups <= coop_cap)
+          ? std::min(static_cast<int>(splits),
+                     std::max(1, coop_cap / total_head_groups))
+          : static_cast<int>(splits);
+
+  Args a{};
+  a.q = reinterpret_cast<const half*>(q.data_ptr());
+  a.kd_u8 = k_data.data_ptr<uint8_t>();
+  a.vd_u8 = v_data.data_ptr<uint8_t>();
+  a.kn_f16 = reinterpret_cast<const half*>(k_norm.data_ptr<at::Half>());
+  a.vn_f16 = reinterpret_cast<const half*>(v_norm.data_ptr<at::Half>());
+  a.u_blocks = u_blocks.data_ptr<int32_t>();
+  a.u_mask = u_mask.data_ptr<uint8_t>();
+  a.u_count = u_count.data_ptr<int32_t>();
+  a.block_table = block_table.data_ptr<int32_t>();
+  if (positions.scalar_type() == at::kLong) {
+    a.pos64 = positions.data_ptr<int64_t>();
+  } else {
+    a.pos32 = positions.data_ptr<int32_t>();
+  }
+  a.lengths = lengths.data_ptr<int32_t>();
+  a.out = reinterpret_cast<half*>(out.data_ptr());
+  a.gate = gate ? reinterpret_cast<const half*>(gate->data_ptr()) : nullptr;
+  a.ws_o = reinterpret_cast<float*>(ws_o.data_ptr());
+  a.ws_ml = ws_ml.data_ptr<float>();
+  a.sq_row = q.stride(0);
+  a.sq_head = q.stride(1);
+  a.sk_block = k_data.stride(0);
+  a.sk_tok = k_data.stride(1);
+  a.sv_block = v_data.stride(0);
+  a.sv_tok = v_data.stride(1);
+  a.sks_block = k_norm.stride(0);
+  a.sks_tok = k_norm.stride(1);
+  a.svs_block = v_norm.stride(0);
+  a.svs_tok = v_norm.stride(1);
+  a.so_row = out.stride(0);
+  a.so_head = out.stride(1);
+  if (gate) {
+    a.sg_row = gate->stride(0);
+    a.sg_head = gate->stride(1);
+  }
+  a.sbt_req = block_table.stride(0);
+  a.u_stride = u_stride;
+  a.M = M;
+  a.B = B;
+  a.M_per_req = M / B;
+  a.HQ = HQ;
+  a.BS = static_cast<int>(k_data.size(1));
+  a.num_blocks = static_cast<int>(k_data.size(0));
+  a.table_width = static_cast<int>(block_table.size(1));
+  a.S = eff_splits;
+  a.scale_log2 = (1.0f / sqrtf(static_cast<float>(D))) * 1.4426950408889634f;
+
+  const bool coop = (total_head_groups * eff_splits <= coop_cap);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (coop) {
+    qsa_sparse_m8_h1_tc_kernel<true, false, false, true>
+        <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
+  } else {
+    qsa_sparse_m8_h1_tc_kernel<false, false, false, true>
+        <<<dim3(HQ, eff_splits, B), 256, 0, stream>>>(a);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -5834,6 +6051,14 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
       "()");
   m.impl("run_sparse_m8_w8_nvfp4", torch::kCUDA,
          &sparse_m8::run_sparse_m8_w8_nvfp4_out);
+  m.def(
+      "run_sparse_m8_w8_tq4(Tensor q, Tensor k_data, Tensor v_data, "
+      "Tensor k_norm, Tensor v_norm, Tensor u_blocks, Tensor u_mask, "
+      "Tensor u_count, Tensor block_table, Tensor positions, Tensor lengths, "
+      "Tensor(a!) out, Tensor? gate, Tensor(b!) ws_o, Tensor(c!) ws_ml, "
+      "int splits=40) -> ()");
+  m.impl("run_sparse_m8_w8_tq4", torch::kCUDA,
+         &sparse_m8::run_sparse_m8_w8_tq4_out);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

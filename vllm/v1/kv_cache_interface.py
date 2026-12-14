@@ -41,6 +41,7 @@ class KVQuantMode(IntEnum):
     INT8_PER_TOKEN_HEAD = 2  # per-token-head dynamic scales for int8
     FP8_PER_TOKEN_HEAD = 3  # per-token-head dynamic scales for fp8
     NVFP4 = 4  # packed fp4 data + fp8 block scales
+    TQ4_NC = 5  # packed 4-bit Lloyd-Max + FP16 norm-corrected scale (130B/head)
 
     @property
     def is_per_token_head(self) -> bool:
@@ -55,6 +56,11 @@ class KVQuantMode(IntEnum):
         """True for NVFP4 packed quantization mode."""
         return self == KVQuantMode.NVFP4
 
+    @property
+    def is_tq4_nc(self) -> bool:
+        """True for TQ4-NC planar packed quantization mode."""
+        return self == KVQuantMode.TQ4_NC
+
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     """Map a ``kv_cache_dtype`` string to a :class:`KVQuantMode`."""
@@ -64,6 +70,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode.FP8_PER_TOKEN_HEAD
     if kv_cache_dtype == "nvfp4":
         return KVQuantMode.NVFP4
+    if kv_cache_dtype == "tq4_nc":
+        return KVQuantMode.TQ4_NC
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
         return KVQuantMode.FP8_PER_TENSOR
     return KVQuantMode.NONE
@@ -202,6 +210,7 @@ class AttentionSpec(KVCacheSpec):
             KVQuantMode.INT8_PER_TOKEN_HEAD: "int8_per_token_head",
             KVQuantMode.FP8_PER_TOKEN_HEAD: "fp8_per_token_head",
             KVQuantMode.NVFP4: "nvfp4",
+            KVQuantMode.TQ4_NC: "tq4_nc",
         }[self.kv_quant_mode]
 
     @property
@@ -221,6 +230,15 @@ class AttentionSpec(KVCacheSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
+        if self.kv_quant_mode.is_tq4_nc:
+            full_dim = (self.head_size // 2) + 2
+            return (
+                2
+                * self.block_size
+                * self.num_kv_heads
+                * full_dim
+                * get_dtype_size(self.dtype)
+            )
         if self.kv_quant_mode.is_nvfp4:
             # Packed layout: fp4 data + fp8 block scales per head.
             full_dim = nvfp4_kv_cache_full_dim(self.head_size)
@@ -338,6 +356,15 @@ class FullAttentionSpec(AttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
+        if self.kv_quant_mode.is_tq4_nc:
+            full_dim = (self.head_size // 2) + 2
+            return (
+                2
+                * self.block_size
+                * self.num_kv_heads
+                * full_dim
+                * get_dtype_size(self.dtype)
+            )
         if self.kv_quant_mode.is_nvfp4:
             # Packed layout per head: fp4 data + fp8 block scales.
             # fp4 data: head_size//2 bytes (2 fp4 values per byte)

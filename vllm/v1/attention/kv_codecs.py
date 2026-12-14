@@ -80,6 +80,13 @@ NVFP4_PLANAR = KVCodec(
     torch.uint8,
     quantized=True,
 )
+TQ4_NC_PLANAR = KVCodec(
+    "tq4_nc",
+    ("tq4_nc", "turboquant_qsa_4bit_nc"),
+    torch.uint8,
+    torch.uint8,
+    quantized=True,
+)
 
 KV_CODECS: tuple[KVCodec, ...] = (
     FP16,
@@ -88,6 +95,7 @@ KV_CODECS: tuple[KVCodec, ...] = (
     FP8_E5M2,
     INT8_PER_TOKEN_HEAD,
     NVFP4_PLANAR,
+    TQ4_NC_PLANAR,
 )
 _BY_ALIAS = {alias: codec for codec in KV_CODECS for alias in codec.aliases}
 
@@ -335,3 +343,57 @@ def split_planar_nvfp4_kv_cache(
         scale_shape, scale_strides, base_off + kv_half_stride + payload_bytes
     )
     return key_data, val_data, k_scale, v_scale
+
+
+def tq4_planar_padded_head_size(head_size: int) -> int:
+    """Return per-token carrier byte width (D/2 packed 4-bit Lloyd-Max + 2B FP16 NC scale)."""
+    if head_size != 256:
+        raise ValueError(f"TQ4-NC planar KV cache requires head_size == 256, got {head_size}")
+    return (head_size // 2) + 2  # 130 bytes/head (16B-aligned per 16-token block)
+
+
+def split_planar_tq4_kv_cache(
+    kv_cache: torch.Tensor,
+    head_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return block-planar (key_data u8, value_data u8, k_norm f16, v_norm f16) views."""
+    if kv_cache.ndim != 5 or kv_cache.dtype != torch.uint8:
+        raise ValueError(
+            f"Expected 5D uint8 TQ4-NC KV cache, got {kv_cache.dtype} {tuple(kv_cache.shape)}"
+        )
+    if kv_cache.shape[1] == 2:
+        num_blocks, _, block_size, num_kv_heads, padded_dim = kv_cache.shape
+        block_stride = kv_cache.stride(0)
+        kv_half_stride = kv_cache.stride(1)
+    elif kv_cache.shape[0] == 2:
+        _, num_blocks, block_size, num_kv_heads, padded_dim = kv_cache.shape
+        kv_half_stride = kv_cache.stride(0)
+        block_stride = kv_cache.stride(1)
+    else:
+        raise ValueError(
+            f"Expected K/V axis of size 2 at dim 0 or 1, got {tuple(kv_cache.shape)}"
+        )
+    data_dim = head_size // 2
+    if padded_dim != data_dim + 2:
+        raise ValueError(f"Expected TQ4-NC carrier dim {data_dim + 2}, got {padded_dim}")
+    base_off = kv_cache.storage_offset()
+    payload_bytes = block_size * num_kv_heads * data_dim
+    if (base_off % 16) != 0 or (block_stride % 16) != 0 or (kv_half_stride % 16) != 0:
+        raise ValueError("TQ4-NC planar KV cache storage must be 16-byte aligned")
+
+    storage = kv_cache.untyped_storage()
+    raw_u8 = torch.empty(0, dtype=torch.uint8, device=kv_cache.device).set_(storage)
+    raw_f16 = torch.empty(0, dtype=torch.float16, device=kv_cache.device).set_(storage)
+
+    data_shape = (num_blocks, block_size, num_kv_heads, data_dim)
+    data_strides = (block_stride, num_kv_heads * data_dim, data_dim, 1)
+    norm_shape = (num_blocks, block_size, num_kv_heads)
+    norm_strides = (block_stride // 2, num_kv_heads, 1)
+
+    key_data = raw_u8.as_strided(data_shape, data_strides, base_off)
+    val_data = raw_u8.as_strided(data_shape, data_strides, base_off + kv_half_stride)
+    k_norm = raw_f16.as_strided(norm_shape, norm_strides, (base_off + payload_bytes) // 2)
+    v_norm = raw_f16.as_strided(
+        norm_shape, norm_strides, (base_off + kv_half_stride + payload_bytes) // 2
+    )
+    return key_data, val_data, k_norm, v_norm
