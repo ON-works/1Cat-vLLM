@@ -32,8 +32,9 @@ CONTENT_TAGS = {THINKING: "thinking", TEXT: "text", INVOKE: "invoke"}
 # Token ids (Inkling 2 tokenizer).
 MESSAGE_MODEL_ID = 200001
 THINKING_ID = 200008
+END_SAMPLING_ID = 200006
 # Tokens that start a non-model message or end a model turn.
-TURN_BOUNDARY_IDS = frozenset({200000, 200002, 200003, 200006})
+TURN_BOUNDARY_IDS = frozenset({200000, 200002, 200003, END_SAMPLING_ID})
 
 
 @dataclass
@@ -115,14 +116,22 @@ def split_reasoning(text: str) -> tuple[str, int | None]:
 def reasoning_ended(token_ids) -> bool:
     """Whether the model's current turn has left its reasoning: a
     `<|message_model|>` followed by a non-thinking token after the last turn
-    boundary (prompt messages and earlier turns are ignored)."""
+    boundary (prompt messages and earlier turns are ignored).
+
+    Trailing `<|content_model_end_sampling|>` (EOS) belongs to the current turn
+    (e.g., when speculative decoding commits the final text segment + EOS in a
+    single step) and must not mask the current turn's `<|message_model|>` marker.
+    """
     ids = list(token_ids)
+    end = len(ids)
+    while end > 0 and ids[end - 1] == END_SAMPLING_ID:
+        end -= 1
     start = 0
-    for k in range(len(ids) - 1, -1, -1):
+    for k in range(end - 1, -1, -1):
         if ids[k] in TURN_BOUNDARY_IDS:
             start = k + 1
             break
-    for k in range(start, len(ids) - 1):
+    for k in range(start, end - 1):
         if ids[k] == MESSAGE_MODEL_ID and ids[k + 1] != THINKING_ID:
             return True
     return False
