@@ -214,10 +214,10 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_tq8_hmma_kernel(const Para
       }
       const __half2 sn2 = __half2half2(sn);
       uint4* d4 = reinterpret_cast<uint4*>(dst);
-      d4[0] = decode_tq4x8_scaled_u4(raw.x, sn2);
-      d4[1] = decode_tq4x8_scaled_u4(raw.y, sn2);
-      d4[2] = decode_tq4x8_scaled_u4(raw.z, sn2);
-      d4[3] = decode_tq4x8_scaled_u4(raw.w, sn2);
+      d4[0] = decode_tq4x8_scaled_u4_shfl(raw.x, tq4_lut_f16, sn2);
+      d4[1] = decode_tq4x8_scaled_u4_shfl(raw.y, tq4_lut_f16, sn2);
+      d4[2] = decode_tq4x8_scaled_u4_shfl(raw.z, tq4_lut_f16, sn2);
+      d4[3] = decode_tq4x8_scaled_u4_shfl(raw.w, tq4_lut_f16, sn2);
     } else if (pg >= 0) {
       if constexpr (FP8_KV) {
         const int64_t off = (int64_t)pg * p.stride_blk + (int64_t)((base + kr) & page_mask) * p.stride_slot +

@@ -276,10 +276,10 @@ __global__ void __launch_bounds__(96 * NTT, MINB) prefill_attn_kernel(
         const int idx = it * NT + tid;
         const uint4 raw = buf_tq4[it];
         const __half2 sn2 = __half2half2(buf_tq4_s[it]);
-        const uint4 u0 = decode_tq4x8_scaled_u4(raw.x, sn2);
-        const uint4 u1 = decode_tq4x8_scaled_u4(raw.y, sn2);
-        const uint4 u2 = decode_tq4x8_scaled_u4(raw.z, sn2);
-        const uint4 u3 = decode_tq4x8_scaled_u4(raw.w, sn2);
+        const uint4 u0 = decode_tq4x8_scaled_u4_shfl(raw.x, tq4_lut_f16, sn2);
+        const uint4 u1 = decode_tq4x8_scaled_u4_shfl(raw.y, tq4_lut_f16, sn2);
+        const uint4 u2 = decode_tq4x8_scaled_u4_shfl(raw.z, tq4_lut_f16, sn2);
+        const uint4 u3 = decode_tq4x8_scaled_u4_shfl(raw.w, tq4_lut_f16, sn2);
         if (idx < BN * 8) {
           const int row = idx >> 3, c8 = idx & 7;
           __half* dst = (c8 < 4) ? (sK + row * LDK + c8 * 32)
