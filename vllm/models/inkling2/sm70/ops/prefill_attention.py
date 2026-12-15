@@ -32,18 +32,22 @@ from vllm.triton_utils import tl, triton
 
 from .fp8_kv import CUDA_E4M3_HELPERS
 from .norm import _l2_clip
+from .tq4_kv import CUDA_TQ4_H128_HELPERS, get_tq4_norms, is_tq4_kv_cache
 
 _EXT = None
 
 _CPP_SRC = r"""
 void prefill_attention_cuda(
-    torch::Tensor q, torch::Tensor r, torch::Tensor proj, torch::Tensor kv, torch::Tensor block_table,
+    torch::Tensor q, torch::Tensor r, torch::Tensor proj, torch::Tensor kv,
+    c10::optional<torch::Tensor> kv_norms,
+    torch::Tensor block_table,
     torch::Tensor seq_lens, torch::Tensor cu_seqlens_q, torch::Tensor gate,
     torch::Tensor sinks, torch::Tensor out, int64_t num_reqs, int64_t max_q,
     int64_t window, int64_t extent, double scale, int64_t variant);
 """
 
-_CUDA_SRC = r"""
+_CUDA_SRC = (
+    r"""
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -51,6 +55,9 @@ _CUDA_SRC = r"""
 #include <cstdint>
 
 using namespace nvcuda;
+"""
+    + CUDA_TQ4_H128_HELPERS
+    + r"""
 
 namespace {
 
@@ -77,14 +84,16 @@ __device__ __forceinline__ int acc_col(int lane, int e) {
   return ACC_COL_EXPR;
 }
 
-template <int NTT, int BN, int MINB, bool FP8_KV>
+template <int NTT, int BN, int MINB, int KV_MODE>
 __global__ void __launch_bounds__(96 * NTT, MINB) prefill_attn_kernel(
     const __half* __restrict__ Q, const void* __restrict__ KV,
+    const __half* __restrict__ KvNorms,
     const __half* __restrict__ Rr, const __half* __restrict__ Proj, const int* __restrict__ BT,
     const int* __restrict__ SeqLens, const int* __restrict__ CuQ,
     const __half* __restrict__ Gate, const __half* __restrict__ Sink,
     __half* __restrict__ Out, int H, int64_t stride_kv_blk, int64_t stride_kv_slot,
-    int64_t stride_kv_h, int64_t stride_bt, int64_t stride_gate,
+    int64_t stride_kv_h, int64_t n_stride_blk, int64_t n_stride_slot, int64_t n_stride_h,
+    int64_t stride_bt, int64_t stride_gate,
     int64_t stride_sink, int page, int E, int window, float scale) {
   constexpr int NW = 3 * NTT;
   constexpr int NT = 32 * NW;
@@ -183,12 +192,42 @@ __global__ void __launch_bounds__(96 * NTT, MINB) prefill_attn_kernel(
 #pragma unroll
   for (int f = 0; f < D / 16; ++f) wmma::fill_fragment(acc[f], 0.f);
 
+  constexpr bool FP8_KV = (KV_MODE == 1);
+  constexpr bool TQ4_KV = (KV_MODE == 2);
   const int* bt = BT + (int64_t)req * stride_bt;
   constexpr int NLD_FP8 = (BN * 16 + NT - 1) / NT;  // 16-byte packed FP8 loads/thread
-  int4 buf[FP8_KV ? 1 : NLD];
+  constexpr int NLD_TQ4 = (BN * 8 + NT - 1) / NT;   // 16-byte packed TQ4 loads/thread (4 K + 4 V)
+  int4 buf[(KV_MODE == 0) ? NLD : 1];
   uint4 buf_fp8[FP8_KV ? NLD_FP8 : 1];
+  uint4 buf_tq4[TQ4_KV ? NLD_TQ4 : 1];
+  __half buf_tq4_s[TQ4_KV ? NLD_TQ4 : 1];
   auto load_tile = [&](int n) {
-    if constexpr (FP8_KV) {
+    if constexpr (TQ4_KV) {
+#pragma unroll
+      for (int it = 0; it < NLD_TQ4; ++it) {
+        const int idx = it * NT + tid;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        __half sn = __float2half_rn(0.f);
+        if (idx < BN * 8) {
+          const int row = idx >> 3, c8 = idx & 7;
+          const int key = n * BN + row;
+          bool ok = key < seqlen_k;
+          if (window > 0) ok = ok && key > pos_lo - window;
+          if (ok) {
+            const int64_t pg = bt[key / page];
+            const int64_t off_head = pg * stride_kv_blk + (int64_t)(key % page) * stride_kv_slot +
+                                     kvh * stride_kv_h;
+            const uint8_t* hp = reinterpret_cast<const uint8_t*>(KV) + off_head;
+            v = __ldg(reinterpret_cast<const uint4*>(hp + c8 * 16));
+            const int64_t noff = pg * n_stride_blk + (int64_t)(key % page) * n_stride_slot +
+                                 kvh * n_stride_h + (c8 < 4 ? 0 : 1);
+            sn = __ldg(KvNorms + noff);
+          }
+        }
+        buf_tq4[it] = v;
+        buf_tq4_s[it] = sn;
+      }
+    } else if constexpr (FP8_KV) {
 #pragma unroll
       for (int it = 0; it < NLD_FP8; ++it) {
         const int idx = it * NT + tid;
@@ -229,8 +268,30 @@ __global__ void __launch_bounds__(96 * NTT, MINB) prefill_attn_kernel(
       }
     }
   };
+  const uint32_t tq4_lut_f16 = TQ4_KV ? tq4_init_lut_f16bits(lane) : 0u;
   auto store_tile = [&]() {
-    if constexpr (FP8_KV) {
+    if constexpr (TQ4_KV) {
+#pragma unroll
+      for (int it = 0; it < NLD_TQ4; ++it) {
+        const int idx = it * NT + tid;
+        const uint4 raw = buf_tq4[it];
+        const __half2 sn2 = __half2half2(buf_tq4_s[it]);
+        const uint4 u0 = decode_tq4x8_scaled_u4(raw.x, sn2);
+        const uint4 u1 = decode_tq4x8_scaled_u4(raw.y, sn2);
+        const uint4 u2 = decode_tq4x8_scaled_u4(raw.z, sn2);
+        const uint4 u3 = decode_tq4x8_scaled_u4(raw.w, sn2);
+        if (idx < BN * 8) {
+          const int row = idx >> 3, c8 = idx & 7;
+          __half* dst = (c8 < 4) ? (sK + row * LDK + c8 * 32)
+                                 : (sV + row * LDK + (c8 - 4) * 32);
+          uint4* d4 = reinterpret_cast<uint4*>(dst);
+          d4[0] = u0;
+          d4[1] = u1;
+          d4[2] = u2;
+          d4[3] = u3;
+        }
+      }
+    } else if constexpr (FP8_KV) {
 #pragma unroll
       for (int it = 0; it < NLD_FP8; ++it) {
         const int idx = it * NT + tid;
@@ -416,34 +477,75 @@ __global__ void __launch_bounds__(96 * NTT, MINB) prefill_attn_kernel(
       sSink[srow] = ss;
     }
     __syncwarp();
+    if constexpr (TQ4_KV) {
+      // Unrotate O = H_128(O_rot) / sqrt(128) in FP32 via per-warp sSw (4 rows x 128 floats = 512 <= 16*36)
 #pragma unroll
-    for (int e = 0; e < 8; e += 2) {
-      const int r = acc_row(lane, e);
-      const int c = acc_col(lane, e);
-      const int tok = tok0 + r;
-      if (tok < q_len) {
-        const float inv_l = sL[r];
-        const float ss = sSink[r];
-        const int64_t base = (int64_t)(q_start + tok);
+      for (int r_blk = 0; r_blk < 16; r_blk += 4) {
 #pragma unroll
-        for (int f = 0; f < D / 16; ++f) {
-          const int col = f * 16 + c;
-          const float2 gv = __half22float2(
-              *reinterpret_cast<const __half2*>(Gate + base * stride_gate + head * D + col));
-          float o0 = acc[f].x[e] / inv_l, o1 = acc[f].x[e + 1] / inv_l;
-          o0 = o0 * sigm(gv.x);
-          o1 = o1 * sigm(gv.y);
-          o0 = o0 * ss;
-          o1 = o1 * ss;
-          *reinterpret_cast<__half2*>(Out + base * qrow + head * D + col) = __floats2half2_rn(o0, o1);
+        for (int e = 0; e < 8; e += 2) {
+          const int r = acc_row(lane, e);
+          if (r >= r_blk && r < r_blk + 4) {
+            const int c = acc_col(lane, e);
+            const float inv_l = sL[r];
+            const float ss = sSink[r];
+#pragma unroll
+            for (int f = 0; f < D / 16; ++f) {
+              const int col = f * 16 + c;
+              sSw[(r - r_blk) * D + col] = (acc[f].x[e] / inv_l) * ss;
+              sSw[(r - r_blk) * D + col + 1] = (acc[f].x[e + 1] / inv_l) * ss;
+            }
+          }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+          const int tok = tok0 + r_blk + rr;
+          if (tok < q_len) {
+            float4 ov = *reinterpret_cast<const float4*>(sSw + rr * D + lane * 4);
+            hadamard128_float4_div_sqrt128_warp(ov, lane);
+            const int64_t base = (int64_t)(q_start + tok);
+            const uint2 raw_g = *reinterpret_cast<const uint2*>(Gate + base * stride_gate + head * D + lane * 4);
+            const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&raw_g.x));
+            const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&raw_g.y));
+            const __half2 h0 = __floats2half2_rn(ov.x * sigm(g0.x), ov.y * sigm(g0.y));
+            const __half2 h1 = __floats2half2_rn(ov.z * sigm(g1.x), ov.w * sigm(g1.y));
+            *reinterpret_cast<uint2*>(Out + base * qrow + head * D + lane * 4) =
+                make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+          }
+        }
+        __syncwarp();
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < 8; e += 2) {
+        const int r = acc_row(lane, e);
+        const int c = acc_col(lane, e);
+        const int tok = tok0 + r;
+        if (tok < q_len) {
+          const float inv_l = sL[r];
+          const float ss = sSink[r];
+          const int64_t base = (int64_t)(q_start + tok);
+#pragma unroll
+          for (int f = 0; f < D / 16; ++f) {
+            const int col = f * 16 + c;
+            const float2 gv = __half22float2(
+                *reinterpret_cast<const __half2*>(Gate + base * stride_gate + head * D + col));
+            float o0 = acc[f].x[e] / inv_l, o1 = acc[f].x[e + 1] / inv_l;
+            o0 = o0 * sigm(gv.x);
+            o1 = o1 * sigm(gv.y);
+            o0 = o0 * ss;
+            o1 = o1 * ss;
+            *reinterpret_cast<__half2*>(Out + base * qrow + head * D + col) = __floats2half2_rn(o0, o1);
+          }
         }
       }
     }
   }
 }
 
-template <int NTT, int BN, int MINB, bool FP8_KV>
+template <int NTT, int BN, int MINB, int KV_MODE>
 void launch(const at::Tensor& q, const at::Tensor& r, const at::Tensor& proj, const at::Tensor& kv,
+            const c10::optional<at::Tensor>& kv_norms,
             const at::Tensor& bt, const at::Tensor& seq_lens, const at::Tensor& cuq,
             const at::Tensor& gate, const at::Tensor& sinks, const at::Tensor& out,
             int64_t num_reqs, int64_t max_q, int64_t window, int64_t extent, double scale) {
@@ -453,7 +555,7 @@ void launch(const at::Tensor& q, const at::Tensor& r, const at::Tensor& proj, co
   const size_t smem = 2 * BN * LDK * sizeof(__half) + NW * 16 * LDS * sizeof(float) +
                       NW * 16 * LDP * sizeof(__half) + NW * 48 * sizeof(float) +
                       NW * 16 * LDM * sizeof(float) + NW * 16 * 24 * sizeof(__half);
-  auto kern = prefill_attn_kernel<NTT, BN, MINB, FP8_KV>;
+  auto kern = prefill_attn_kernel<NTT, BN, MINB, KV_MODE>;
   static bool attr_set = false;
   if (!attr_set && smem > 48 * 1024) {
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -461,48 +563,67 @@ void launch(const at::Tensor& q, const at::Tensor& r, const at::Tensor& proj, co
   }
   const int H = (int)q.size(1);
   const int Hkv = (int)kv.size(2);
+  const __half* n_ptr = kv_norms.has_value() ? reinterpret_cast<const __half*>(kv_norms->data_ptr()) : nullptr;
+  const int64_t n_sb = kv_norms.has_value() ? kv_norms->stride(0) : 0;
+  const int64_t n_ss = kv_norms.has_value() ? kv_norms->stride(1) : 0;
+  const int64_t n_sh = kv_norms.has_value() ? kv_norms->stride(2) : 0;
   dim3 grid((unsigned)((max_q + 16 * NTT - 1) / (16 * NTT)), Hkv, (unsigned)num_reqs);
   kern<<<grid, 96 * NTT, smem, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __half*>(q.data_ptr()), kv.data_ptr(),
+      reinterpret_cast<const __half*>(q.data_ptr()), kv.data_ptr(), n_ptr,
       reinterpret_cast<const __half*>(r.data_ptr()), reinterpret_cast<const __half*>(proj.data_ptr()),
       bt.data_ptr<int>(), seq_lens.data_ptr<int>(),
       cuq.data_ptr<int>(), reinterpret_cast<const __half*>(gate.data_ptr()),
       reinterpret_cast<const __half*>(sinks.data_ptr()), reinterpret_cast<__half*>(out.data_ptr()),
-      H, kv.stride(0), kv.stride(1), kv.stride(2), bt.stride(0), gate.stride(0),
+      H, kv.stride(0), kv.stride(1), kv.stride(2), n_sb, n_ss, n_sh, bt.stride(0), gate.stride(0),
       sinks.stride(0), (int)kv.size(1), (int)extent, (int)window, (float)scale);
 }
 
 }  // namespace
 
 void prefill_attention_cuda(
-    torch::Tensor q, torch::Tensor r, torch::Tensor proj, torch::Tensor kv, torch::Tensor block_table,
+    torch::Tensor q, torch::Tensor r, torch::Tensor proj, torch::Tensor kv,
+    c10::optional<torch::Tensor> kv_norms,
+    torch::Tensor block_table,
     torch::Tensor seq_lens, torch::Tensor cu_seqlens_q, torch::Tensor gate,
     torch::Tensor sinks, torch::Tensor out, int64_t num_reqs, int64_t max_q,
     int64_t window, int64_t extent, double scale, int64_t variant) {
-  const bool fp8_kv = kv.scalar_type() == at::kByte;
-  TORCH_CHECK(fp8_kv || kv.scalar_type() == at::kHalf, "kv must be fp16 or uint8 (fp8_e4m3fn)");
-  if (fp8_kv) {
+  const bool byte_kv = kv.scalar_type() == at::kByte;
+  const bool tq4_kv = byte_kv && kv.size(3) == 128;
+  const bool fp8_kv = byte_kv && !tq4_kv;
+  TORCH_CHECK(byte_kv || kv.scalar_type() == at::kHalf, "kv must be fp16 or uint8 (fp8/tq4)");
+  if (byte_kv) {
     TORCH_CHECK(reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0 &&
                 kv.stride(0) % 16 == 0 && kv.stride(1) % 16 == 0 && kv.stride(2) % 16 == 0,
-                "fp8 kv must be 16-byte aligned for vectorized LDG.E.128");
+                "byte kv must be 16-byte aligned for vectorized LDG.E.128");
   }
-  if (fp8_kv) {
+  if (tq4_kv) {
+    TORCH_CHECK(kv_norms.has_value() && kv_norms->is_cuda() &&
+                kv_norms->scalar_type() == at::kHalf && kv_norms->size(3) == 2,
+                "tq4 prefill requires FP16 kv_norms [N, BS, Hkv, 2]");
     switch (variant) {
-      case 0: launch<2, 32, 1, true>(q, r, proj, kv, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
-      case 1: launch<1, 32, 2, true>(q, r, proj, kv, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
-      case 2: launch<1, 64, 2, true>(q, r, proj, kv, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      case 0: launch<2, 32, 1, 2>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      case 1: launch<1, 32, 2, 2>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      case 2: launch<1, 64, 2, 2>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      default: TORCH_CHECK(false, "bad variant");
+    }
+  } else if (fp8_kv) {
+    switch (variant) {
+      case 0: launch<2, 32, 1, 1>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      case 1: launch<1, 32, 2, 1>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      case 2: launch<1, 64, 2, 1>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
       default: TORCH_CHECK(false, "bad variant");
     }
   } else {
     switch (variant) {
-      case 0: launch<2, 32, 1, false>(q, r, proj, kv, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
-      case 1: launch<1, 32, 2, false>(q, r, proj, kv, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
-      case 2: launch<1, 64, 2, false>(q, r, proj, kv, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      case 0: launch<2, 32, 1, 0>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      case 1: launch<1, 32, 2, 0>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
+      case 2: launch<1, 64, 2, 0>(q, r, proj, kv, kv_norms, block_table, seq_lens, cu_seqlens_q, gate, sinks, out, num_reqs, max_q, window, extent, scale); break;
       default: TORCH_CHECK(false, "bad variant");
     }
   }
 }
 """
+)
 
 # Accumulator element -> (row, col) of a 16x16 WMMA fp32 tile (measured with a probe).
 _ACC_ROW_EXPR = (
@@ -524,7 +645,7 @@ def _ext():
             "VLLM_INKLING2_SM70_EXT_DIR",
             os.path.expanduser("~/.cache/vllm/inkling2_sm70_ext"),
         )
-        build_dir = os.path.join(build_dir, "prefill_attention")
+        build_dir = os.path.join(build_dir, "prefill_attention_tq4_v4")
         os.makedirs(build_dir, exist_ok=True)
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
         src = (
@@ -533,7 +654,7 @@ def _ext():
             .replace("ACC_COL_EXPR", _ACC_COL_EXPR)
         )
         _EXT = load_inline(
-            name="inkling2_sm70_prefill_attention",
+            name="inkling2_sm70_prefill_attention_tq4_v4",
             cpp_sources=[_CPP_SRC],
             cuda_sources=[src],
             functions=["prefill_attention_cuda"],
@@ -551,6 +672,8 @@ def _ext():
 def prepare_prefill_attention() -> None:
     """Build the extension (at model load, never inside a forward)."""
     _ext()
+    from .tq4_kv import _tq4_ext
+    _tq4_ext()
 
 
 def supports_prefill_attention(
@@ -689,7 +812,7 @@ def prefill_attention(
         and kv_cache.data_ptr() % 16 == 0
     )
     assert (
-        kv_cache.dtype in (torch.float16, torch.float8_e4m3fn)
+        kv_cache.dtype in (torch.float16, torch.float8_e4m3fn, torch.uint8)
         and q.dtype == torch.float16
     )
     kv_arg = (
@@ -697,6 +820,7 @@ def prefill_attention(
         if kv_cache.dtype == torch.float8_e4m3fn
         else kv_cache
     )
+    kv_norms = get_tq4_norms(kv_cache) if is_tq4_kv_cache(kv_cache) else None
     extent = rel_proj.shape[1]
     assert extent % 16 == 0 and extent >= 128
     if num_actual_tokens < num_tokens:
@@ -708,6 +832,7 @@ def prefill_attention(
         r,
         rel_proj,
         kv_arg,
+        kv_norms,
         block_table,
         seq_lens,
         cu_seqlens_q,

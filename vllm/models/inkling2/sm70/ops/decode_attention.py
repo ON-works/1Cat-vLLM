@@ -28,12 +28,23 @@ import os
 import torch
 
 from .fp8_kv import CUDA_E4M3_HELPERS
+from .tq4_kv import (
+    CUDA_TQ4_H128_HELPERS,
+    get_tq4_norms,
+    get_tq4_prologue_scratch,
+    is_tq4_kv_cache,
+    quantize_inkling_tq4,
+)
 
-_CUDA_SRC = r"""
+_CUDA_SRC = (
+    r"""
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
+"""
+    + CUDA_TQ4_H128_HELPERS
+    + r"""
 
 #define HD 128
 #define NWARPS 4
@@ -50,7 +61,9 @@ struct Params {
   const __half* r_scale;  // [Hq, 16]
   const float* tau;       // [T] or null
   const __half* rel_proj; // [16, E]
-  const void* kv;         // [nb, bs, Hkv, 2*HD] (fp16 or uint8 fp8_e4m3fn)
+  const void* kv;         // [nb, bs, Hkv, 2*HD] (fp16/fp8) or [nb, bs, Hkv, 128] (tq4)
+  const __half* kv_norms; // [nb, bs, Hkv, 2] (tq4 only, else nullptr)
+  int64_t n_stride_blk, n_stride_slot, n_stride_h;
   const int* block_table; // [R, max_blocks]
   const int* seq_lens;    // [R]
   const int* cu_q;        // [R + 1]
@@ -104,9 +117,11 @@ __device__ __forceinline__ float clip_factor(float ss, float thr, float eps) {
   return fminf(__fdiv_rn(thr, __fadd_rn(norm, eps)), 1.f);
 }
 
-// TQ query tokens x G heads per CTA.
-template <int TQ, int G, bool HAS_TAU, bool FP8_KV>
+// TQ query tokens x G heads per CTA. KV_MODE: 0=FP16, 1=FP8, 2=TQ4-NC (144 B/head).
+template <int TQ, int G, bool HAS_TAU, int KV_MODE>
 __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
+  constexpr bool FP8_KV = (KV_MODE == 1);
+  constexpr bool TQ4_KV = (KV_MODE == 2);
   constexpr int ROWS = TQ * G;
   constexpr int NACC = TQ == 1 ? 4 : 2;   // independent QK accumulators per row
   constexpr int VPRE = TQ <= 2 ? 32 : 8;  // V rows of a tile loaded up front
@@ -164,12 +179,39 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
   int t = split * NWARPS + w;
   int base, page;
   lookup(t, base, page);
-  uint4 kk[FP8_KV ? 1 : 16];
-  uint2 vv[FP8_KV ? 1 : VPRE];
+  uint4 kk[(KV_MODE == 0) ? 16 : 1];
+  uint2 vv[(KV_MODE == 0) ? VPRE : 1];
   uint4 kk_fp8[FP8_KV ? 8 : 1];
   uint32_t vv_fp8[FP8_KV ? VPRE : 1];
+  uint4 kk_tq4[TQ4_KV ? 4 : 1];
+  uint16_t vv_tq4[TQ4_KV ? VPRE : 1];
+  float s_nc_k = 0.f, s_nc_v = 0.f;
+  const float tq4_lut = TQ4_KV ? tq4_init_lut_f32(lane) : 0.f;
   auto issue = [&]() {
-    if constexpr (FP8_KV) {
+    if constexpr (TQ4_KV) {
+      s_nc_k = 0.f;
+      s_nc_v = 0.f;
+      if (page >= 0) {
+        const int64_t off = (int64_t)page * p.stride_blk + (int64_t)((base + lane) & page_mask) * p.stride_slot + (int64_t)kvh * p.stride_h;
+        const uint8_t* hp = reinterpret_cast<const uint8_t*>(p.kv) + off;
+        const uint4* kp = reinterpret_cast<const uint4*>(hp);
+#pragma unroll
+        for (int c = 0; c < 4; c++) kk_tq4[c] = __ldg(kp + c);
+        const int64_t noff = (int64_t)page * p.n_stride_blk + (int64_t)((base + lane) & page_mask) * p.n_stride_slot + (int64_t)kvh * p.n_stride_h;
+        const uint32_t np = __ldg(reinterpret_cast<const uint32_t*>(p.kv_norms + noff));
+        unpack2(np, s_nc_k, s_nc_v);
+      }
+#pragma unroll
+      for (int j = 0; j < VPRE; j++) {
+        const int pg = __shfl_sync(0xffffffffu, page, j);
+        vv_tq4[j] = 0u;
+        if (pg >= 0) {
+          const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((base + j) & page_mask) * p.stride_slot +
+                               (int64_t)kvh * p.stride_h + 64 + lane * 2;
+          vv_tq4[j] = __ldg(reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(p.kv) + voff));
+        }
+      }
+    } else if constexpr (FP8_KV) {
       if (page >= 0) {
         const int64_t off = (int64_t)page * p.stride_blk + (int64_t)((base + lane) & page_mask) * p.stride_slot + (int64_t)kvh * p.stride_h;
         const uint4* kp = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(p.kv) + off);
@@ -243,6 +285,9 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
           if (HAS_TAU) v = rnd16(__fmul_rn(v, tau));
           yp[i] = v;
         }
+        if constexpr (TQ4_KV) {
+          hadamard128_float4_div_sqrt128_warp(y, lane);
+        }
         *reinterpret_cast<float4*>(q_s + r * HD + lane * 4) = y;
       }
       {
@@ -290,39 +335,58 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
       for (int r = 0; r < ROWS; r++)
 #pragma unroll
         for (int a = 0; a < NACC; a++) sa[r][a] = 0.f;
-      if (kvalid) {
+      if constexpr (TQ4_KV) {
+        // Convergent across all 32 lanes for __shfl_sync warp-register LUT (invalid lanes have s_nc_k=0)
 #pragma unroll
         for (int c = 0; c < 16; c++) {
-          uint4 kc;
-          if constexpr (FP8_KV) {
-            const uint4 raw16 = kk_fp8[c >> 1];
-            const uint32_t lo4 = (c & 1) ? raw16.z : raw16.x;
-            const uint32_t hi4 = (c & 1) ? raw16.w : raw16.y;
-            const uint2 h_lo = unpack_fp8x4_to_uint2(lo4);
-            const uint2 h_hi = unpack_fp8x4_to_uint2(hi4);
-            kc = make_uint4(h_lo.x, h_lo.y, h_hi.x, h_hi.y);
-          } else {
-            kc = kk[c];
-          }
-          float kf[8];
-          unpack2(kc.x, kf[0], kf[1]); unpack2(kc.y, kf[2], kf[3]);
-          unpack2(kc.z, kf[4], kf[5]); unpack2(kc.w, kf[6], kf[7]);
+          const uint4 raw16 = kk_tq4[c >> 2];
+          const uint32_t w32 = ((c & 3) == 0) ? raw16.x : ((c & 3) == 1) ? raw16.y : ((c & 3) == 2) ? raw16.z : raw16.w;
+          const float4 k0 = decode_tq4x4_f32_shfl(static_cast<uint16_t>(w32 & 0xFFFFu), tq4_lut);
+          const float4 k1 = decode_tq4x4_f32_shfl(static_cast<uint16_t>(w32 >> 16), tq4_lut);
 #pragma unroll
           for (int r = 0; r < ROWS; r++) {
             const float4 a = *reinterpret_cast<const float4*>(q_s + r * HD + c * 8);
             const float4 b = *reinterpret_cast<const float4*>(q_s + r * HD + c * 8 + 4);
             float v = sa[r][c % NACC];
-            v = fmaf(a.x, kf[0], v); v = fmaf(a.y, kf[1], v); v = fmaf(a.z, kf[2], v); v = fmaf(a.w, kf[3], v);
-            v = fmaf(b.x, kf[4], v); v = fmaf(b.y, kf[5], v); v = fmaf(b.z, kf[6], v); v = fmaf(b.w, kf[7], v);
+            v = fmaf(a.x, k0.x, v); v = fmaf(a.y, k0.y, v); v = fmaf(a.z, k0.z, v); v = fmaf(a.w, k0.w, v);
+            v = fmaf(b.x, k1.x, v); v = fmaf(b.y, k1.y, v); v = fmaf(b.z, k1.z, v); v = fmaf(b.w, k1.w, v);
             sa[r][c % NACC] = v;
           }
         }
+      } else if (kvalid) {
+#pragma unroll
+          for (int c = 0; c < 16; c++) {
+            uint4 kc;
+            if constexpr (FP8_KV) {
+              const uint4 raw16 = kk_fp8[c >> 1];
+              const uint32_t lo4 = (c & 1) ? raw16.z : raw16.x;
+              const uint32_t hi4 = (c & 1) ? raw16.w : raw16.y;
+              const uint2 h_lo = unpack_fp8x4_to_uint2(lo4);
+              const uint2 h_hi = unpack_fp8x4_to_uint2(hi4);
+              kc = make_uint4(h_lo.x, h_lo.y, h_hi.x, h_hi.y);
+            } else {
+              kc = kk[c];
+            }
+            float kf[8];
+            unpack2(kc.x, kf[0], kf[1]); unpack2(kc.y, kf[2], kf[3]);
+            unpack2(kc.z, kf[4], kf[5]); unpack2(kc.w, kf[6], kf[7]);
+#pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+              const float4 a = *reinterpret_cast<const float4*>(q_s + r * HD + c * 8);
+              const float4 b = *reinterpret_cast<const float4*>(q_s + r * HD + c * 8 + 4);
+              float v = sa[r][c % NACC];
+              v = fmaf(a.x, kf[0], v); v = fmaf(a.y, kf[1], v); v = fmaf(a.z, kf[2], v); v = fmaf(a.w, kf[3], v);
+              v = fmaf(b.x, kf[4], v); v = fmaf(b.y, kf[5], v); v = fmaf(b.z, kf[6], v); v = fmaf(b.w, kf[7], v);
+              sa[r][c % NACC] = v;
+            }
+          }
       }
 #pragma unroll
       for (int r = 0; r < ROWS; r++) {
         float v = sa[r][0];
 #pragma unroll
         for (int a = 1; a < NACC; a++) v += sa[r][a];
+        if constexpr (TQ4_KV) v *= s_nc_k;
         s[r] = v;
       }
     }
@@ -371,40 +435,62 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
     // P.V, lane owns dims [4 * lane, 4 * lane + 4)
 #pragma unroll
     for (int j = 0; j < 32; j++) {
-      uint2 vj;
-      if constexpr (FP8_KV) {
-        uint32_t raw4 = 0u;
+      if constexpr (TQ4_KV) {
+        uint16_t raw2 = 0u;
         if (j < VPRE) {
-          raw4 = vv_fp8[j];
+          raw2 = vv_tq4[j];
         } else {
           const int pg = __shfl_sync(0xffffffffu, page, j);
           if (pg >= 0) {
             const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((cur_base + j) & page_mask) * p.stride_slot +
-                                 (int64_t)kvh * p.stride_h + HD + lane * 4;
-            raw4 = __ldg(reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(p.kv) + voff));
+                                 (int64_t)kvh * p.stride_h + 64 + lane * 2;
+            raw2 = __ldg(reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(p.kv) + voff));
           }
         }
-        vj = unpack_fp8x4_to_uint2(raw4);
-      } else {
-        if (j < VPRE) {
-          vj = vv[j];
-        } else {
-          vj = make_uint2(0u, 0u);
-          const int pg = __shfl_sync(0xffffffffu, page, j);
-          if (pg >= 0) {
-            const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((cur_base + j) & page_mask) * p.stride_slot +
-                                 (int64_t)kvh * p.stride_h + HD + lane * 4;
-            vj = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(p.kv) + voff));
-          }
-        }
-      }
-      float vf[4];
-      unpack2(vj.x, vf[0], vf[1]); unpack2(vj.y, vf[2], vf[3]);
+        const float sn_v = __shfl_sync(0xffffffffu, s_nc_v, j);
+        const float4 vf4 = decode_tq4x4_f32_shfl(raw2, tq4_lut);
 #pragma unroll
-      for (int r = 0; r < ROWS; r++) {
-        const float pj = my_p[r * 32 + j];
-        acc[r][0] = fmaf(pj, vf[0], acc[r][0]); acc[r][1] = fmaf(pj, vf[1], acc[r][1]);
-        acc[r][2] = fmaf(pj, vf[2], acc[r][2]); acc[r][3] = fmaf(pj, vf[3], acc[r][3]);
+        for (int r = 0; r < ROWS; r++) {
+          const float pjv = my_p[r * 32 + j] * sn_v;
+          acc[r][0] = fmaf(pjv, vf4.x, acc[r][0]); acc[r][1] = fmaf(pjv, vf4.y, acc[r][1]);
+          acc[r][2] = fmaf(pjv, vf4.z, acc[r][2]); acc[r][3] = fmaf(pjv, vf4.w, acc[r][3]);
+        }
+      } else {
+        uint2 vj;
+        if constexpr (FP8_KV) {
+          uint32_t raw4 = 0u;
+          if (j < VPRE) {
+            raw4 = vv_fp8[j];
+          } else {
+            const int pg = __shfl_sync(0xffffffffu, page, j);
+            if (pg >= 0) {
+              const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((cur_base + j) & page_mask) * p.stride_slot +
+                                   (int64_t)kvh * p.stride_h + HD + lane * 4;
+              raw4 = __ldg(reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(p.kv) + voff));
+            }
+          }
+          vj = unpack_fp8x4_to_uint2(raw4);
+        } else {
+          if (j < VPRE) {
+            vj = vv[j];
+          } else {
+            vj = make_uint2(0u, 0u);
+            const int pg = __shfl_sync(0xffffffffu, page, j);
+            if (pg >= 0) {
+              const int64_t voff = (int64_t)pg * p.stride_blk + (int64_t)((cur_base + j) & page_mask) * p.stride_slot +
+                                   (int64_t)kvh * p.stride_h + HD + lane * 4;
+              vj = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(p.kv) + voff));
+            }
+          }
+        }
+        float vf[4];
+        unpack2(vj.x, vf[0], vf[1]); unpack2(vj.y, vf[2], vf[3]);
+#pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+          const float pj = my_p[r * 32 + j];
+          acc[r][0] = fmaf(pj, vf[0], acc[r][0]); acc[r][1] = fmaf(pj, vf[1], acc[r][1]);
+          acc[r][2] = fmaf(pj, vf[2], acc[r][2]); acc[r][3] = fmaf(pj, vf[3], acc[r][3]);
+        }
       }
     }
     __syncwarp();
@@ -505,17 +591,43 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
       if (r < rows) O[r] = fma((double)__ldcg(ob + sp * sp_stride + ((r / G) * p.Hq + r % G) * HD), (double)wt_sm[r * 128 + sp], O[r]);
     }
   }
+  if constexpr (TQ4_KV) {
+    __syncthreads();
 #pragma unroll
-  for (int r = 0; r < ROWS; r++) {
-    if (r < rows) {
+    for (int r = 0; r < ROWS; r++) {
+      if (r < rows) {
+        const float den = s_den[r];
+        smem[r * HD + td] = den > 0.f ? (float)O[r] / den : 0.f;
+      }
+    }
+    __syncthreads();
+    for (int r = w; r < rows; r += NWARPS) {
       const float den = s_den[r];
-      const float o = den > 0.f ? (float)O[r] / den : 0.f;
       const float lse2 = den > 0.f ? s_ms[r] + lg2f(den) : -INFINITY;
-      float y = o * sigmoidf_(g_s[r * HD + td]);
-      y = y * sigmoidf_(lse2 * LN2_F - sk_s[r]);
+      const float ss = sigmoidf_(lse2 * LN2_F - sk_s[r]);
+      float4 ov = *reinterpret_cast<const float4*>(smem + r * HD + lane * 4);
+      hadamard128_float4_div_sqrt128_warp(ov, lane);
+      const float4 gv = *reinterpret_cast<const float4*>(g_s + r * HD + lane * 4);
+      const __half2 h0 = __floats2half2_rn(ov.x * sigmoidf_(gv.x) * ss, ov.y * sigmoidf_(gv.y) * ss);
+      const __half2 h1 = __floats2half2_rn(ov.z * sigmoidf_(gv.z) * ss, ov.w * sigmoidf_(gv.w) * ss);
       const int token = q_start + tok0 + r / G;
       const int head = kvh * G + r % G;
-      p.out[token * (p.Hq * HD) + head * HD + td] = __float2half_rn(y);
+      *reinterpret_cast<uint2*>(p.out + token * (p.Hq * HD) + head * HD + lane * 4) =
+          make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    }
+  } else {
+#pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+      if (r < rows) {
+        const float den = s_den[r];
+        const float o = den > 0.f ? (float)O[r] / den : 0.f;
+        const float lse2 = den > 0.f ? s_ms[r] + lg2f(den) : -INFINITY;
+        float y = o * sigmoidf_(g_s[r * HD + td]);
+        y = y * sigmoidf_(lse2 * LN2_F - sk_s[r]);
+        const int token = q_start + tok0 + r / G;
+        const int head = kvh * G + r % G;
+        p.out[token * (p.Hq * HD) + head * HD + td] = __float2half_rn(y);
+      }
     }
   }
 #else
@@ -547,7 +659,7 @@ __global__ void __launch_bounds__(NTHREADS) decode_kernel(const Params p) {
 #endif
 }
 
-template <int TQ, int G, bool HAS_TAU, bool FP8_KV>
+template <int TQ, int G, bool HAS_TAU, int KV_MODE>
 static void launch(const Params& p, int num_reqs, cudaStream_t stream) {
   constexpr int ROWS = TQ * G;
   const size_t smem_a = (size_t)(ROWS * HD + ROWS * 16 + NWARPS * ROWS * 32) * sizeof(float);
@@ -555,19 +667,20 @@ static void launch(const Params& p, int num_reqs, cudaStream_t stream) {
   size_t smem = smem_a > smem_b ? smem_a : smem_b;
   smem += (size_t)(ROWS * HD + ROWS) * sizeof(float);  // gate / sink staging
   dim3 grid(p.S, p.Hkv * p.ntg, num_reqs);
-  decode_kernel<TQ, G, HAS_TAU, FP8_KV><<<grid, NTHREADS, smem, stream>>>(p);
+  decode_kernel<TQ, G, HAS_TAU, KV_MODE><<<grid, NTHREADS, smem, stream>>>(p);
 }
 
-template <int G, bool HAS_TAU, bool FP8_KV>
+template <int G, bool HAS_TAU, int KV_MODE>
 static void dispatch_tq(const Params& p, int tq, int num_reqs, cudaStream_t stream) {
-  if (tq == 1) launch<1, G, HAS_TAU, FP8_KV>(p, num_reqs, stream);
-  else if (tq == 2) launch<2, G, HAS_TAU, FP8_KV>(p, num_reqs, stream);
-  else launch<4, G, HAS_TAU, FP8_KV>(p, num_reqs, stream);
+  if (tq == 1) launch<1, G, HAS_TAU, KV_MODE>(p, num_reqs, stream);
+  else if (tq == 2) launch<2, G, HAS_TAU, KV_MODE>(p, num_reqs, stream);
+  else launch<4, G, HAS_TAU, KV_MODE>(p, num_reqs, stream);
 }
 
 void decode_attention_cuda(
     torch::Tensor q, torch::Tensor r, torch::Tensor q_scale, torch::Tensor r_scale,
     c10::optional<torch::Tensor> tau, torch::Tensor rel_proj, torch::Tensor kv,
+    c10::optional<torch::Tensor> kv_norms,
     torch::Tensor block_table, torch::Tensor seq_lens, torch::Tensor cu_q,
     torch::Tensor gate, torch::Tensor sinks, torch::Tensor out,
     torch::Tensor o_part, torch::Tensor lse_part, torch::Tensor counters,
@@ -580,14 +693,28 @@ void decode_attention_cuda(
   p.r_scale = reinterpret_cast<const __half*>(r_scale.data_ptr());
   p.tau = tau.has_value() ? tau->data_ptr<float>() : nullptr;
   p.rel_proj = reinterpret_cast<const __half*>(rel_proj.data_ptr());
-  const bool fp8_kv = kv.scalar_type() == at::kByte;
-  TORCH_CHECK(fp8_kv || kv.scalar_type() == at::kHalf, "kv must be fp16 or uint8 (fp8_e4m3fn)");
-  if (fp8_kv) {
+  const bool byte_kv = kv.scalar_type() == at::kByte;
+  const bool tq4_kv = byte_kv && kv.size(3) == 128;
+  const bool fp8_kv = byte_kv && !tq4_kv;
+  TORCH_CHECK(byte_kv || kv.scalar_type() == at::kHalf, "kv must be fp16 or uint8 (fp8/tq4)");
+  if (byte_kv) {
     TORCH_CHECK(reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0 &&
                 kv.stride(0) % 16 == 0 && kv.stride(1) % 16 == 0 && kv.stride(2) % 16 == 0,
-                "fp8 kv must be 16-byte aligned for vectorized LDG.E.128");
+                "byte kv must be 16-byte aligned for vectorized LDG.E.128");
   }
   p.kv = kv.data_ptr();
+  if (tq4_kv) {
+    TORCH_CHECK(kv_norms.has_value() && kv_norms->is_cuda() &&
+                kv_norms->scalar_type() == at::kHalf && kv_norms->size(3) == 2,
+                "tq4 decode requires FP16 kv_norms [N, BS, Hkv, 2]");
+    p.kv_norms = reinterpret_cast<const __half*>(kv_norms->data_ptr());
+    p.n_stride_blk = kv_norms->stride(0);
+    p.n_stride_slot = kv_norms->stride(1);
+    p.n_stride_h = kv_norms->stride(2);
+  } else {
+    p.kv_norms = nullptr;
+    p.n_stride_blk = p.n_stride_slot = p.n_stride_h = 0;
+  }
   p.block_table = block_table.data_ptr<int>();
   p.seq_lens = seq_lens.data_ptr<int>();
   p.cu_q = cu_q.data_ptr<int>();
@@ -623,20 +750,25 @@ void decode_attention_cuda(
   p.eps = (float)eps;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(G == 3, "decode_attention supports a GQA group of 3 only");
-  if (fp8_kv) {
-    if (p.tau) dispatch_tq<3, true, true>(p, tq, (int)num_reqs, stream);
-    else dispatch_tq<3, false, true>(p, tq, (int)num_reqs, stream);
+  if (tq4_kv) {
+    if (p.tau) dispatch_tq<3, true, 2>(p, tq, (int)num_reqs, stream);
+    else dispatch_tq<3, false, 2>(p, tq, (int)num_reqs, stream);
+  } else if (fp8_kv) {
+    if (p.tau) dispatch_tq<3, true, 1>(p, tq, (int)num_reqs, stream);
+    else dispatch_tq<3, false, 1>(p, tq, (int)num_reqs, stream);
   } else {
-    if (p.tau) dispatch_tq<3, true, false>(p, tq, (int)num_reqs, stream);
-    else dispatch_tq<3, false, false>(p, tq, (int)num_reqs, stream);
+    if (p.tau) dispatch_tq<3, true, 0>(p, tq, (int)num_reqs, stream);
+    else dispatch_tq<3, false, 0>(p, tq, (int)num_reqs, stream);
   }
 }
 """
+)
 
 _CPP_SRC = r"""
 void decode_attention_cuda(
     torch::Tensor q, torch::Tensor r, torch::Tensor q_scale, torch::Tensor r_scale,
     c10::optional<torch::Tensor> tau, torch::Tensor rel_proj, torch::Tensor kv,
+    c10::optional<torch::Tensor> kv_norms,
     torch::Tensor block_table, torch::Tensor seq_lens, torch::Tensor cu_q,
     torch::Tensor gate, torch::Tensor sinks, torch::Tensor out,
     torch::Tensor o_part, torch::Tensor lse_part, torch::Tensor counters,
@@ -669,12 +801,12 @@ def _ext():
             "VLLM_INKLING2_SM70_EXT_DIR",
             os.path.expanduser("~/.cache/vllm/inkling2_sm70_ext"),
         )
-        build_dir = os.path.join(build_dir, "decode_attention")
+        build_dir = os.path.join(build_dir, "decode_attention_tq4_v3")
         os.makedirs(build_dir, exist_ok=True)
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
         src = _CUDA_SRC.replace("CUDA_E4M3_HELPERS_PLACEHOLDER", CUDA_E4M3_HELPERS)
         _EXT = load_inline(
-            name="inkling2_sm70_decode_attention",
+            name="inkling2_sm70_decode_attention_tq4_v3",
             cpp_sources=[_CPP_SRC],
             cuda_sources=[src],
             functions=["decode_attention_cuda"],
@@ -724,7 +856,6 @@ def prepare_decode_attention(device: torch.device) -> None:
     _ext()
     if _USE_TQ8_HMMA:
         from .tq8_hmma import get_tq8_hmma_ext
-
         get_tq8_hmma_ext()
     _counters(device)
     _dummy(device)
@@ -822,6 +953,7 @@ def decode_attention(
         if kv_cache.dtype == torch.float8_e4m3fn
         else kv_cache
     )
+    kv_norms = get_tq4_norms(kv_cache) if is_tq4_kv_cache(kv_cache) else None
     if (
         _USE_TQ8_HMMA
         and 3 <= max_query_len <= 8
@@ -840,6 +972,7 @@ def decode_attention(
             tau,
             rel_proj,
             kv_arg,
+            kv_norms,
             block_table,
             seq_lens,
             cu_seqlens_q,
@@ -866,6 +999,7 @@ def decode_attention(
         tau,
         rel_proj,
         kv_arg,
+        kv_norms,
         block_table,
         seq_lens,
         cu_seqlens_q,
@@ -914,7 +1048,9 @@ def kv_conv_prologue(
     from .sconv import _attn_prologue_kernel
 
     num_tokens = kv_slot_mapping.shape[0]
-    num_heads, head_dim = key_cache.shape[2:]
+    tq4_kv = is_tq4_kv_cache(key_cache)
+    num_heads = key_cache.shape[2]
+    head_dim = 128 if tq4_kv else key_cache.shape[3]
     dynamic = k_dynamic is not None
     if dynamic:
         assert v_dynamic is not None
@@ -923,9 +1059,18 @@ def kv_conv_prologue(
     else:
         width = k_weight.shape[1]
         dyn_strides = (0, 0)
-    fp8_kv = key_cache.dtype == torch.float8_e4m3fn
-    kc = key_cache.view(torch.uint8) if fp8_kv else key_cache
-    vc = value_cache.view(torch.uint8) if fp8_kv else value_cache
+    fp8_kv = (not tq4_kv) and (key_cache.dtype == torch.float8_e4m3fn)
+    if tq4_kv:
+        k_tmp, v_tmp, tmp_slots = get_tq4_prologue_scratch(
+            k.device, num_heads, num_tokens
+        )
+        kc = k_tmp
+        vc = v_tmp
+        slot_arg = tmp_slots[:num_tokens]
+    else:
+        kc = key_cache.view(torch.uint8) if fp8_kv else key_cache
+        vc = value_cache.view(torch.uint8) if fp8_kv else value_cache
+        slot_arg = kv_slot_mapping
     block_t = 4
     grid = (triton.cdiv(num_tokens, block_t), num_heads, 2)
     unused = k
@@ -939,7 +1084,7 @@ def kv_conv_prologue(
         cache,
         kc,
         vc,
-        kv_slot_mapping,
+        slot_arg,
         positions,
         seq_idx,
         slot_mapping,
@@ -995,3 +1140,7 @@ def kv_conv_prologue(
         num_warps=4,
         enable_fp_fusion=False,
     )
+    if tq4_kv:
+        quantize_inkling_tq4(
+            kc[0, :num_tokens], vc[0, :num_tokens], key_cache, kv_slot_mapping
+        )

@@ -80,6 +80,13 @@ from .ops.prefill_attention import (
 )
 from .ops.rel_attention import MODE_OUT_LSE, rel_attention
 from .ops.sconv import attention_prologue, shift_rel_proj
+from .ops.tq4_kv import (
+    TQ4_KV_HEAD_SIZE,
+    hadamard128_fp16_rows_div_sqrt128_,
+    is_tq4_kv_cache,
+)
+
+_GLOBAL_TQ4 = os.environ.get("VLLM_INKLING2_SM70_GLOBAL_TQ4", "0") == "1"
 
 # One-launch CUDA decode attention (q/r clip, relative bias, split-KV, gate and
 # sink) for batches of at most `_DECODE_ATTN_MAX_Q` query tokens per request.
@@ -164,6 +171,7 @@ class Inkling2AttentionBackend(AttentionBackend):
         "half",
         "fp8",
         "fp8_e4m3",
+        "turboquant_4bit_nc",
     )
 
     @staticmethod
@@ -197,6 +205,76 @@ class Inkling2AttentionBackend(AttentionBackend):
         return (0, 1, 2, 3)
 
 
+def resolve_inkling2_global_kv_codec(
+    vllm_config: VllmConfig,
+    head_dim: int = 128,
+    *,
+    force_fp16: bool = False,
+    global_tq4_env: bool | None = None,
+) -> str:
+    """Resolve the global-layer KV cache codec with explicit CLI/env precedence.
+
+    Precedence:
+      1. force_fp16=True -> "fp16" (DSpark draft / explicit FP16 layers)
+      2. CLI --kv-cache-dtype turboquant_4bit_nc -> "tq4_nc" (requires head_dim==128)
+      3. Legacy env VLLM_INKLING2_SM70_GLOBAL_TQ4=1:
+         - Conflicts with explicit float16/half -> raises ValueError (fail closed so a
+           stale env var can never silently override an FP16 rollback).
+         - Allowed with auto/fp8/fp8_e4m3 -> "tq4_nc".
+      4. CLI fp8 / fp8_e4m3 -> "fp8_e4m3"
+      5. Otherwise -> "fp16"
+
+    Fails closed if sleep_mode is enabled while TQ4-NC is selected (paired sidecar
+    reallocation across sleep/wake is not wired yet).
+    """
+    if force_fp16:
+        return "fp16"
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype not in (
+        "auto",
+        "fp16",
+        "float16",
+        "half",
+        "fp8",
+        "fp8_e4m3",
+        "turboquant_4bit_nc",
+    ):
+        raise ValueError(
+            "Inkling2 on SM70 supports fp16, fp8_e4m3, or turboquant_4bit_nc KV cache, "
+            f"got {cache_dtype}"
+        )
+    use_env = _GLOBAL_TQ4 if global_tq4_env is None else global_tq4_env
+    if cache_dtype == "turboquant_4bit_nc":
+        if head_dim != 128:
+            raise ValueError(
+                f"Inkling2 SM70 turboquant_4bit_nc requires head_dim=128, got {head_dim}"
+            )
+        codec = "tq4_nc"
+    elif use_env:
+        if cache_dtype in ("fp16", "float16", "half"):
+            raise ValueError(
+                "Conflicting KV cache configuration: VLLM_INKLING2_SM70_GLOBAL_TQ4=1 "
+                f"cannot override explicit --kv-cache-dtype {cache_dtype}"
+            )
+        codec = "tq4_nc" if head_dim == 128 else "fp8_e4m3"
+    elif cache_dtype in ("fp8", "fp8_e4m3"):
+        codec = "fp8_e4m3"
+    else:
+        codec = "fp16"
+
+    if codec == "tq4_nc":
+        sleep_on = bool(
+            getattr(vllm_config.model_config, "enable_sleep_mode", False)
+            or getattr(vllm_config.cache_config, "enable_sleep_mode", False)
+        )
+        if sleep_on:
+            raise ValueError(
+                "Inkling2 SM70 TQ4-NC does not support enable_sleep_mode / live KV "
+                "reallocation yet (norm sidecar is bound to a single cache generation)."
+            )
+    return codec
+
+
 def _kv_cache_spec(
     vllm_config: VllmConfig,
     num_kv_heads: int,
@@ -215,8 +293,17 @@ def _kv_cache_spec(
             dtype=dtype,
             sliding_window=sliding_window,
         )
-    cache_dtype = vllm_config.cache_config.cache_dtype
-    if not force_fp16 and cache_dtype in ("fp8", "fp8_e4m3"):
+    codec = resolve_inkling2_global_kv_codec(
+        vllm_config, head_dim=head_dim, force_fp16=force_fp16
+    )
+    if codec == "tq4_nc":
+        return FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=TQ4_KV_HEAD_SIZE,
+            dtype=torch.uint8,
+        )
+    if codec == "fp8_e4m3":
         dtype = torch.float8_e4m3fn
     return FullAttentionSpec(
         block_size=block_size,
@@ -382,11 +469,15 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         )
 
         vllm_config = get_current_vllm_config()
-        cache_dtype = vllm_config.cache_config.cache_dtype
-        if cache_dtype not in ("auto", "float16", "half", "fp8", "fp8_e4m3"):
-            raise ValueError(
-                "Inkling2 on SM70 supports fp16 or fp8_e4m3 KV cache, "
-                f"got {cache_dtype}"
+        resolved_global_codec = resolve_inkling2_global_kv_codec(
+            vllm_config, head_dim=self.head_dim, force_fp16=is_local
+        )
+        if not is_local:
+            logger.info(
+                "Inkling2 SM70 global KV codec resolved: layer=%s codec=%s head_dim=%d",
+                prefix,
+                resolved_global_codec,
+                self.head_dim,
             )
         self.max_decode_query_len = max_decode_query_len(
             self.num_heads, self.num_kv_heads
@@ -519,6 +610,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if is_tq4_kv_cache(kv_cache):
+            return kv_cache, kv_cache
         # [nb, bs, H, 2D] -> K = [..., :D], V = [..., D:] (same strides).
         return kv_cache[..., : self.head_dim], kv_cache[..., self.head_dim :]
 
@@ -840,6 +933,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             clip_threshold=self.qk_clip,
             rel_threshold=self.rel_clip,
         )
+        if is_tq4_kv_cache(kv_cache):
+            hadamard128_fp16_rows_div_sqrt128_(clipped_q)
         prefill_attention(
             clipped_q,
             clipped_r,
@@ -990,7 +1085,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 md.num_reqs,
                 self.num_kv_heads,
                 md.max_query_len,
-                is_fp8_kv=(kv_cache.dtype == torch.float8_e4m3fn),
+                is_fp8_kv=(kv_cache.dtype in (torch.float8_e4m3fn, torch.uint8)),
             ),
             qk_clip=self.qk_clip,
             rel_clip=self.rel_clip,

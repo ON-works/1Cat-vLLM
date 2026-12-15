@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# ruff: noqa: E501
 """Opt-in SM70 8-warp bank-conflict-free HMMA TQ=8 decode/verify attention kernel."""
-
 import os
-
+import torch
 from .fp8_kv import CUDA_E4M3_HELPERS
+from .tq4_kv import CUDA_TQ4_H128_HELPERS
 
-_CUDA_SRC = r"""
+_CUDA_SRC = (
+    r"""
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda.h>
@@ -20,6 +19,9 @@ _CUDA_SRC = r"""
 using namespace nvcuda;
 
 CUDA_E4M3_HELPERS_PLACEHOLDER
+"""
+    + CUDA_TQ4_H128_HELPERS
+    + r"""
 
 namespace {
 
@@ -66,6 +68,8 @@ struct Params {
   const __half *q, *r, *q_scale, *r_scale, *rel_proj, *gate, *sinks;
   const float* tau;
   const void* kv;
+  const __half* kv_norms;
+  int64_t n_stride_blk, n_stride_slot, n_stride_h;
   const int *block_table, *seq_lens, *cu_q;
   __half* out;
   float *o_part, *lse_part;
@@ -76,8 +80,10 @@ struct Params {
   float scale_log2, q_thr, r_thr, eps;
 };
 
-template <bool HAS_TAU, bool FP8_KV>
+template <bool HAS_TAU, int KV_MODE>
 __global__ void __launch_bounds__(NTHREADS, 2) decode_tq8_hmma_kernel(const Params p) {
+  constexpr bool FP8_KV = (KV_MODE == 1);
+  constexpr bool TQ4_KV = (KV_MODE == 2);
   constexpr int TQ = 8;
   constexpr int G = 3;
   constexpr int ROWS = 24;
@@ -147,13 +153,22 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_tq8_hmma_kernel(const Para
         for (int i = 0; i < 4; i++) { x[i] = __fmul_rn(x[i], sc[i]); ss = __fadd_rn(ss, __fmul_rn(x[i], x[i])); }
         ss = warp_sum(ss);
         const float f = clip_factor(ss, p.q_thr, p.eps);
-        __half h4[4];
+        float4 qv4;
+        float* qvp = reinterpret_cast<float*>(&qv4);
 #pragma unroll
         for (int i = 0; i < 4; i++) {
           float v = rnd16(__fmul_rn(x[i], f));
           if (HAS_TAU) v = rnd16(__fmul_rn(v, tau));
-          h4[i] = __float2half_rn(v);
+          qvp[i] = v;
         }
+        if constexpr (TQ4_KV) {
+          hadamard128_float4_div_sqrt128_warp(qv4, lane);
+        }
+        __half h4[4];
+        h4[0] = __float2half_rn(qv4.x);
+        h4[1] = __float2half_rn(qv4.y);
+        h4[2] = __float2half_rn(qv4.z);
+        h4[3] = __float2half_rn(qv4.w);
         *reinterpret_cast<uint2*>(q_s + r * HD_PAD + lane * 4) = *reinterpret_cast<const uint2*>(h4);
       }
       {
@@ -178,15 +193,35 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_tq8_hmma_kernel(const Para
   if (tid < ROWS_PAD) { s_m[tid] = -INFINITY; s_l[tid] = 0.f; }
   __syncthreads();
 
+  const uint32_t tq4_lut_f16 = TQ4_KV ? tq4_init_lut_f16bits(lane) : 0u;
   const int kr = tid >> 2;
   const int kg = tid & 3;
   auto load_tile_to_smem = [&](int base, int v_offset) {
     const int pg = s_pages[kr];
     __half* dst = kv_s + kr * HD_PAD + kg * 32;
-    if (pg >= 0) {
-      const int64_t off = (int64_t)pg * p.stride_blk + (int64_t)((base + kr) & page_mask) * p.stride_slot +
-                          (int64_t)kvh * p.stride_h + v_offset + kg * 32;
+    if constexpr (TQ4_KV) {
+      uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+      __half sn = __float2half_rn(0.f);
+      if (pg >= 0) {
+        const bool is_v = (v_offset != 0);
+        const int64_t off_head = (int64_t)pg * p.stride_blk + (int64_t)((base + kr) & page_mask) * p.stride_slot +
+                                 (int64_t)kvh * p.stride_h;
+        const uint8_t* hp = reinterpret_cast<const uint8_t*>(p.kv) + off_head;
+        raw = __ldg(reinterpret_cast<const uint4*>(hp + (is_v ? 64 : 0) + kg * 16));
+        const int64_t noff = (int64_t)pg * p.n_stride_blk + (int64_t)((base + kr) & page_mask) * p.n_stride_slot +
+                             (int64_t)kvh * p.n_stride_h + (is_v ? 1 : 0);
+        sn = __ldg(p.kv_norms + noff);
+      }
+      const __half2 sn2 = __half2half2(sn);
+      uint4* d4 = reinterpret_cast<uint4*>(dst);
+      d4[0] = decode_tq4x8_scaled_u4(raw.x, sn2);
+      d4[1] = decode_tq4x8_scaled_u4(raw.y, sn2);
+      d4[2] = decode_tq4x8_scaled_u4(raw.z, sn2);
+      d4[3] = decode_tq4x8_scaled_u4(raw.w, sn2);
+    } else if (pg >= 0) {
       if constexpr (FP8_KV) {
+        const int64_t off = (int64_t)pg * p.stride_blk + (int64_t)((base + kr) & page_mask) * p.stride_slot +
+                            (int64_t)kvh * p.stride_h + v_offset + kg * 32;
         const uint4* ptr = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(p.kv) + off);
         uint4 r0 = __ldg(ptr); uint4 r1 = __ldg(ptr + 1);
         uint2* d2 = reinterpret_cast<uint2*>(dst);
@@ -195,6 +230,8 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_tq8_hmma_kernel(const Para
         d2[4] = unpack_fp8x4_to_uint2(r1.x); d2[5] = unpack_fp8x4_to_uint2(r1.y);
         d2[6] = unpack_fp8x4_to_uint2(r1.z); d2[7] = unpack_fp8x4_to_uint2(r1.w);
       } else {
+        const int64_t off = (int64_t)pg * p.stride_blk + (int64_t)((base + kr) & page_mask) * p.stride_slot +
+                            (int64_t)kvh * p.stride_h + v_offset + kg * 32;
         const uint4* ptr = reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(p.kv) + off);
         uint4* d4 = reinterpret_cast<uint4*>(dst);
         d4[0] = __ldg(ptr); d4[1] = __ldg(ptr + 1); d4[2] = __ldg(ptr + 2); d4[3] = __ldg(ptr + 3);
@@ -381,7 +418,37 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_tq8_hmma_kernel(const Para
     }
     __syncthreads();
 
-    if (tid < HD) {
+    if constexpr (TQ4_KV) {
+      if (tid < HD) {
+        const int td = tid;
+        const float ms = s_ms[r];
+        double O_acc = 0.0;
+        double den_acc = (double)ex2f(sk_s[r] * LOG2E_F - ms);
+        for (int s = 0; s < active; s++) {
+          const int idx = (s * p.T + token) * p.Hq + head;
+          const float lse = p.lse_part[idx];
+          if (lse > -INFINITY) {
+            const double wt = (double)ex2f(lse - ms);
+            den_acc += wt;
+            O_acc = fma(wt, (double)p.o_part[idx * HD + td], O_acc);
+          }
+        }
+        o_tmp[td] = den_acc > 0.0 ? (float)(O_acc / den_acc) : 0.f;
+      }
+      __syncthreads();
+      if (w == 0) {
+        float4 ov = *reinterpret_cast<const float4*>(o_tmp + lane * 4);
+        hadamard128_float4_div_sqrt128_warp(ov, lane);
+        const uint2 raw_g = *reinterpret_cast<const uint2*>(g_s + r * HD + lane * 4);
+        float g0, g1, g2, g3;
+        unpack2(raw_g.x, g0, g1); unpack2(raw_g.y, g2, g3);
+        const __half2 h0 = __floats2half2_rn(ov.x * sigmoidf_(g0), ov.y * sigmoidf_(g1));
+        const __half2 h1 = __floats2half2_rn(ov.z * sigmoidf_(g2), ov.w * sigmoidf_(g3));
+        *reinterpret_cast<uint2*>(p.out + (int64_t)token * p.Hq * HD + head * HD + lane * 4) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+      }
+      __syncthreads();
+    } else if (tid < HD) {
       const int td = tid;
       const float ms = s_ms[r];
       double O_acc = 0.0;
@@ -405,6 +472,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_tq8_hmma_kernel(const Para
 void decode_tq8_hmma_cuda(
     torch::Tensor q, torch::Tensor r, torch::Tensor q_scale, torch::Tensor r_scale,
     c10::optional<torch::Tensor> tau, torch::Tensor rel_proj, torch::Tensor kv,
+    c10::optional<torch::Tensor> kv_norms,
     torch::Tensor block_table, torch::Tensor seq_lens, torch::Tensor cu_q,
     torch::Tensor gate, torch::Tensor sinks, torch::Tensor out,
     torch::Tensor o_part, torch::Tensor lse_part, torch::Tensor counters,
@@ -437,8 +505,22 @@ void decode_tq8_hmma_cuda(
   p.r_scale = reinterpret_cast<const __half*>(r_scale.data_ptr());
   p.tau = tau.has_value() ? tau->data_ptr<float>() : nullptr;
   p.rel_proj = reinterpret_cast<const __half*>(rel_proj.data_ptr());
-  const bool fp8_kv = kv.scalar_type() == at::kByte;
+  const bool byte_kv = kv.scalar_type() == at::kByte;
+  const bool tq4_kv = byte_kv && kv.size(3) == 128;
+  const bool fp8_kv = byte_kv && !tq4_kv;
   p.kv = kv.data_ptr();
+  if (tq4_kv) {
+    TORCH_CHECK(kv_norms.has_value() && kv_norms->is_cuda() &&
+                kv_norms->scalar_type() == at::kHalf && kv_norms->size(3) == 2,
+                "tq4 tq8_hmma requires FP16 kv_norms [N, BS, Hkv, 2]");
+    p.kv_norms = reinterpret_cast<const __half*>(kv_norms->data_ptr());
+    p.n_stride_blk = kv_norms->stride(0);
+    p.n_stride_slot = kv_norms->stride(1);
+    p.n_stride_h = kv_norms->stride(2);
+  } else {
+    p.kv_norms = nullptr;
+    p.n_stride_blk = p.n_stride_slot = p.n_stride_h = 0;
+  }
   p.block_table = block_table.data_ptr<int>();
   p.seq_lens = seq_lens.data_ptr<int>();
   p.cu_q = cu_q.data_ptr<int>();
@@ -475,12 +557,15 @@ void decode_tq8_hmma_cuda(
               + (24 * HD) * sizeof(__half) + 24 * sizeof(float) + 256;
   dim3 grid(p.S, p.Hkv, num_reqs);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  if (fp8_kv) {
-    if (p.tau) decode_tq8_hmma_kernel<true, true><<<grid, NTHREADS, smem, stream>>>(p);
-    else decode_tq8_hmma_kernel<false, true><<<grid, NTHREADS, smem, stream>>>(p);
+  if (tq4_kv) {
+    if (p.tau) decode_tq8_hmma_kernel<true, 2><<<grid, NTHREADS, smem, stream>>>(p);
+    else decode_tq8_hmma_kernel<false, 2><<<grid, NTHREADS, smem, stream>>>(p);
+  } else if (fp8_kv) {
+    if (p.tau) decode_tq8_hmma_kernel<true, 1><<<grid, NTHREADS, smem, stream>>>(p);
+    else decode_tq8_hmma_kernel<false, 1><<<grid, NTHREADS, smem, stream>>>(p);
   } else {
-    if (p.tau) decode_tq8_hmma_kernel<true, false><<<grid, NTHREADS, smem, stream>>>(p);
-    else decode_tq8_hmma_kernel<false, false><<<grid, NTHREADS, smem, stream>>>(p);
+    if (p.tau) decode_tq8_hmma_kernel<true, 0><<<grid, NTHREADS, smem, stream>>>(p);
+    else decode_tq8_hmma_kernel<false, 0><<<grid, NTHREADS, smem, stream>>>(p);
   }
 }
 
@@ -489,21 +574,24 @@ void decode_tq8_hmma_cuda(
 void tq8_hmma_cuda(
     torch::Tensor q, torch::Tensor r, torch::Tensor q_scale, torch::Tensor r_scale,
     c10::optional<torch::Tensor> tau, torch::Tensor rel_proj, torch::Tensor kv,
+    c10::optional<torch::Tensor> kv_norms,
     torch::Tensor block_table, torch::Tensor seq_lens, torch::Tensor cu_q,
     torch::Tensor gate, torch::Tensor sinks, torch::Tensor out,
     torch::Tensor o_part, torch::Tensor lse_part, torch::Tensor counters,
     int64_t num_reqs, int64_t num_splits, int64_t window,
     double softmax_scale, double q_thr, double r_thr, double eps) {
-  decode_tq8_hmma_cuda(q, r, q_scale, r_scale, tau, rel_proj, kv, block_table, seq_lens, cu_q,
+  decode_tq8_hmma_cuda(q, r, q_scale, r_scale, tau, rel_proj, kv, kv_norms, block_table, seq_lens, cu_q,
                        gate, sinks, out, o_part, lse_part, counters, num_reqs, num_splits,
                        window, softmax_scale, q_thr, r_thr, eps);
 }
 """
+)
 
 _CPP_SRC = r"""
 void tq8_hmma_cuda(
     torch::Tensor q, torch::Tensor r, torch::Tensor q_scale, torch::Tensor r_scale,
     c10::optional<torch::Tensor> tau, torch::Tensor rel_proj, torch::Tensor kv,
+    c10::optional<torch::Tensor> kv_norms,
     torch::Tensor block_table, torch::Tensor seq_lens, torch::Tensor cu_q,
     torch::Tensor gate, torch::Tensor sinks, torch::Tensor out,
     torch::Tensor o_part, torch::Tensor lse_part, torch::Tensor counters,
@@ -518,26 +606,21 @@ def get_tq8_hmma_ext():
     global _EXT_TQ8
     if _EXT_TQ8 is None:
         from torch.utils.cpp_extension import load_inline
-
         build_dir = os.environ.get(
             "VLLM_INKLING2_SM70_EXT_DIR",
             os.path.expanduser("~/.cache/vllm/inkling2_sm70_ext"),
         )
-        build_dir = os.path.join(build_dir, "tq8_hmma")
+        build_dir = os.path.join(build_dir, "tq8_hmma_tq4_v4")
         os.makedirs(build_dir, exist_ok=True)
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.0")
         src = _CUDA_SRC.replace("CUDA_E4M3_HELPERS_PLACEHOLDER", CUDA_E4M3_HELPERS)
         _EXT_TQ8 = load_inline(
-            name="inkling2_sm70_tq8_hmma",
+            name="inkling2_sm70_tq8_hmma_tq4_v4",
             cpp_sources=[_CPP_SRC],
             cuda_sources=[src],
             functions=["tq8_hmma_cuda"],
             build_directory=build_dir,
-            extra_cuda_cflags=[
-                "-O3",
-                "-lineinfo",
-                "-gencode=arch=compute_70,code=sm_70",
-            ],
+            extra_cuda_cflags=["-O3", "-lineinfo", "-gencode=arch=compute_70,code=sm_70"],
             verbose=False,
         )
     return _EXT_TQ8
