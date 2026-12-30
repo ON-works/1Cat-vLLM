@@ -165,7 +165,7 @@ impl Inkling2Rank {
         let block_size = plan.block_size as i32;
         let stream = sess.compute_stream();
 
-        let resolved = resolve_weights(sess, &arena, model_cfg, plan, rank, stream)?;
+        let mut resolved = resolve_weights(sess, &arena, model_cfg, plan, rank, stream)?;
         let inter_local = resolved.inter_local;
         let num_layers = resolved.layers.len();
         let num_kv_layers = resolved.num_kv_layers;
@@ -475,7 +475,14 @@ impl Inkling2Rank {
         );
         let d_workspace = sess.alloc_buffer(workspace_bytes)?;
         ops_mem::stream_sync(stream)?;
-
+        moe::init_qpn2(
+            sess,
+            rank,
+            &mut resolved.layers,
+            &d_workspace,
+            hidden_size,
+            stream,
+        )?;
         // Size-KV-Last: measure live free VRAM and budget KV, SWA ring, and prefix state slots.
         let max_swa_window = resolved
             .max_swa_window

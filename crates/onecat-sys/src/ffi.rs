@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20403;
+pub const ONECAT_ABI_VERSION: u32 = 20404;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -113,6 +113,7 @@ pub enum OnecatMoeActivation {
     ONECAT_MOE_ACT_SWIGLU = 0,
     ONECAT_MOE_ACT_GEGLU = 1,
     ONECAT_MOE_ACT_CLAMPED_RELU2 = 2,
+    ONECAT_MOE_ACT_SOFTCAP_SWIGLU = 3,
 }
 
 #[repr(C)]
@@ -3924,6 +3925,8 @@ pub struct OnecatMoeSkinnyNvfp4W13Desc {
     pub swiglu_limit: f32,
     pub vec4_interleaved: bool,
     pub scale_format: i32,
+    pub gate_softcap: f32,
+    pub up_softcap: f32,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W13Desc {
@@ -3946,6 +3949,8 @@ impl Default for OnecatMoeSkinnyNvfp4W13Desc {
             swiglu_limit: 0.0,
             vec4_interleaved: false,
             scale_format: ONECAT_NVFP4_SCALES_FP8,
+            gate_softcap: 0.0,
+            up_softcap: 0.0,
         }
     }
 }
@@ -4044,6 +4049,8 @@ pub struct OnecatMoeNvfp4GroupedDesc {
     pub per_expert_scale: *const f32,
     pub activation: OnecatMoeActivation,
     pub scale_format: i32,
+    pub gate_softcap: f32,
+    pub up_softcap: f32,
 }
 
 impl Default for OnecatMoeNvfp4GroupedDesc {
@@ -4076,6 +4083,8 @@ impl Default for OnecatMoeNvfp4GroupedDesc {
             per_expert_scale: std::ptr::null(),
             activation: OnecatMoeActivation::ONECAT_MOE_ACT_SWIGLU,
             scale_format: ONECAT_NVFP4_SCALES_FP8,
+            gate_softcap: 0.0,
+            up_softcap: 0.0,
         }
     }
 }

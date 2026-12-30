@@ -2,22 +2,205 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Inkling-2-Mini 384-choose-8 Polymorphic MoE execution (NVFP4 / Dense-MXFP8 / FP8 / WNA16 / GGUF).
 
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMoeDenseDesc,
-    OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeNvfp4GroupedDesc,
-    OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeWna16Desc, OnecatQuantLayout,
-    OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMoeActivation,
+    OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc,
+    OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
+    OnecatMoeRouterDesc, OnecatMoeWna16Desc, OnecatQuantLayout, OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 
 use crate::blocks::get_tensor_opt_any;
 
 use super::Inkling2Rank;
-use super::types::{Inkling2Meta, Inkling2MoeFormat, Inkling2MoeWeights};
+use super::types::{
+    Inkling2LayerWeights, Inkling2Meta, Inkling2Mlp, Inkling2MoeFormat, Inkling2MoeWeights,
+};
+
+#[inline]
+pub(super) fn inkling2_qpn2_moe_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ONECAT_INKLING2_QPN2_MOE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+pub(super) fn init_qpn2(
+    sess: &Session,
+    rank: usize,
+    layers: &mut [Inkling2LayerWeights],
+    d_workspace: &DeviceBuffer,
+    hidden_size: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let has_moe = layers.iter().any(|l| matches!(l.mlp, Inkling2Mlp::Moe(_)));
+    if !has_moe {
+        return Ok(());
+    }
+    let qpn2_moe_layers =
+        prepack_inkling2_moe_nvfp4(sess, layers, d_workspace, hidden_size, stream)?;
+    tracing::info!(
+        rank,
+        qpn2_moe_enabled = inkling2_qpn2_moe_enabled(),
+        qpn2_moe_layers,
+        "Inkling2 MoE SM70 acceleration configuration"
+    );
+    Ok(())
+}
+
+/// Opt-in (`ONECAT_INKLING2_QPN2_MOE=1`) in-place `QPN2_VEC4` prepack of Inkling-2 NVFP4 MoE
+/// weights. Allocates a one-shot temporary device buffer (~183 MiB for Inkling-2 W13) and drops it
+/// immediately after syncing — before live KV cache budgeting — so zero permanent VRAM is lost.
+pub(super) fn prepack_inkling2_moe_nvfp4(
+    sess: &Session,
+    layers: &mut [Inkling2LayerWeights],
+    d_workspace: &DeviceBuffer,
+    hidden_size: i32,
+    stream: OnecatStream,
+) -> Result<usize> {
+    if !inkling2_qpn2_moe_enabled() || hidden_size <= 0 || (hidden_size % 32) != 0 {
+        return Ok(0);
+    }
+    let align256 = |n: usize| (n + 255) & !255;
+    let h = hidden_size as usize;
+    let mut need_ws = 0usize;
+    for layer in layers.iter() {
+        if let Inkling2Mlp::Moe(moe) = &layer.mlp
+            && let Inkling2MoeFormat::Nvfp4 {
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
+                ..
+            } = &moe.format
+            && moe.inter_local > 0
+            && (moe.inter_local % 32) == 0
+            && moe.num_experts > 0
+        {
+            let e = moe.num_experts as usize;
+            let inter = moe.inter_local as usize;
+            let w13_c = e * (2 * inter) * (h / 2);
+            let w13_s = e * (2 * inter) * (h / 16);
+            let w2_c = e * h * (inter / 2);
+            let w2_s = e * h * (inter / 16);
+            need_ws = need_ws
+                .max(align256(w13_c) + w13_s)
+                .max(align256(w2_c) + w2_s);
+        }
+    }
+    if need_ws == 0 {
+        return Ok(0);
+    }
+    let tmp_ws = if d_workspace.len() < need_ws {
+        Some(sess.alloc_buffer(need_ws)?)
+    } else {
+        None
+    };
+    let ws_buf = tmp_ws.as_ref().unwrap_or(d_workspace);
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut packed_layers = 0usize;
+
+    for layer in layers.iter_mut() {
+        if let Inkling2Mlp::Moe(moe) = &mut layer.mlp {
+            let inter_local = moe.inter_local;
+            let num_experts = moe.num_experts;
+            if inter_local <= 0 || (inter_local % 32) != 0 || num_experts <= 0 {
+                continue;
+            }
+            if let Inkling2MoeFormat::Nvfp4 {
+                w13_codes,
+                w13_scales,
+                w2_codes,
+                w2_scales,
+                layout,
+                vec4_interleaved,
+                ..
+            } = &mut moe.format
+                && *layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW
+            {
+                let ptr_key = (w13_codes.as_u64(), w2_codes.as_u64());
+                if seen.insert(ptr_key) {
+                    let e = num_experts as usize;
+                    let inter = inter_local as usize;
+                    let w13_c_bytes = e * (2 * inter) * (h / 2);
+                    let w13_s_bytes = e * (2 * inter) * (h / 16);
+                    let w2_c_bytes = e * h * (inter / 2);
+                    let w2_s_bytes = e * h * (inter / 16);
+                    let ws_c = DeviceMutPtr::from_buf(ws_buf);
+                    let ws_s13 = DeviceMutPtr::from_buf_offset(ws_buf, align256(w13_c_bytes));
+                    ops_moe::moe_nvfp4_qpn_prepack(
+                        &OnecatMoeNvfp4PrepackDesc {
+                            raw_codes: w13_codes.as_ptr(),
+                            raw_scales: w13_scales.as_ptr(),
+                            dst_qcodes: ws_c.as_mut_ptr(),
+                            dst_qscales: ws_s13.as_mut_ptr(),
+                            num_experts,
+                            n_rows: 2 * inter_local,
+                            k_cols: hidden_size,
+                            vec4_interleaved: true,
+                            is_w13: true,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_raw_u64(w13_codes.as_u64()),
+                        DevicePtr::from_buf(ws_buf),
+                        w13_c_bytes,
+                        stream,
+                    )?;
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_raw_u64(w13_scales.as_u64()),
+                        DevicePtr::from_buf_offset(ws_buf, align256(w13_c_bytes)),
+                        w13_s_bytes,
+                        stream,
+                    )?;
+
+                    let ws_s2 = DeviceMutPtr::from_buf_offset(ws_buf, align256(w2_c_bytes));
+                    ops_moe::moe_nvfp4_qpn_prepack(
+                        &OnecatMoeNvfp4PrepackDesc {
+                            raw_codes: w2_codes.as_ptr(),
+                            raw_scales: w2_scales.as_ptr(),
+                            dst_qcodes: ws_c.as_mut_ptr(),
+                            dst_qscales: ws_s2.as_mut_ptr(),
+                            num_experts,
+                            n_rows: hidden_size,
+                            k_cols: inter_local,
+                            vec4_interleaved: true,
+                            is_w13: false,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_raw_u64(w2_codes.as_u64()),
+                        DevicePtr::from_buf(ws_buf),
+                        w2_c_bytes,
+                        stream,
+                    )?;
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_raw_u64(w2_scales.as_u64()),
+                        DevicePtr::from_buf_offset(ws_buf, align256(w2_c_bytes)),
+                        w2_s_bytes,
+                        stream,
+                    )?;
+                }
+                *layout = OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2;
+                *vec4_interleaved = true;
+                packed_layers += 1;
+            }
+        }
+    }
+    ops_mem::stream_sync(stream)?;
+    drop(tmp_ws);
+    Ok(packed_layers)
+}
 
 /// Resolves polymorphic Inkling-2-Mini MoE weights (`NVFP4` / `WNA16` / `FP8Block` / `Dense-FP16-BF16` / `GGUF`).
 pub(super) fn resolve_inkling2_moe_opt(
@@ -118,6 +301,7 @@ pub(super) fn resolve_inkling2_moe_opt(
                 w2_gscales,
                 w2_global_scale,
                 layout: m13.layout,
+                vec4_interleaved: false,
             },
         }));
     }
@@ -308,8 +492,46 @@ impl Inkling2Rank {
                 w2_gscales,
                 w2_global_scale,
                 layout,
+                vec4_interleaved,
             } => {
-                if moe.swiglu_gate_cap > 0.0 || moe.swiglu_up_cap > 0.0 {
+                if *layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2
+                    && (moe.swiglu_gate_cap > 0.0 || moe.swiglu_up_cap > 0.0)
+                {
+                    ops_moe::moe_nvfp4_grouped_forward(
+                        sess,
+                        &OnecatMoeNvfp4GroupedDesc {
+                            hidden_states: self.d_hidden.as_ptr(),
+                            w13_codes: w13_codes.as_ptr(),
+                            w13_scales: w13_scales.as_ptr(),
+                            w13_gscales: w13_gscales.as_typed_ptr::<f32>(),
+                            w13_global_scale_host: *w13_global_scale,
+                            w2_codes: w2_codes.as_ptr(),
+                            w2_scales: w2_scales.as_ptr(),
+                            w2_gscales: w2_gscales.as_typed_ptr::<f32>(),
+                            w2_global_scale_host: *w2_global_scale,
+                            expert_ids: self.d_expert_ids.as_ptr() as *const i32,
+                            expert_weights: self.d_expert_weights.as_ptr() as *const f32,
+                            shared_out: std::ptr::null(),
+                            shared_gate_logits: std::ptr::null(),
+                            output: self.d_moe_out.as_mut_ptr(),
+                            workspace: ws_ptr.as_mut_ptr(),
+                            workspace_bytes: ws_bytes,
+                            num_tokens,
+                            num_experts: moe.num_experts,
+                            top_k: moe.top_k,
+                            hidden_size,
+                            intermediate_size: moe.inter_local,
+                            swiglu_limit: 0.0,
+                            layout: *layout,
+                            vec4_interleaved: *vec4_interleaved,
+                            activation: OnecatMoeActivation::ONECAT_MOE_ACT_SOFTCAP_SWIGLU,
+                            gate_softcap: moe.swiglu_gate_cap,
+                            up_softcap: moe.swiglu_up_cap,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                } else if moe.swiglu_gate_cap > 0.0 || moe.swiglu_up_cap > 0.0 {
                     ops_moe::moe_nvfp4_softcap_forward(
                         sess,
                         &OnecatMoeNvfp4SoftcapDesc {
