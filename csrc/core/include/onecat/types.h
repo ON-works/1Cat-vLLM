@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20403u
+#define ONECAT_ABI_VERSION 20404u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
@@ -95,7 +95,8 @@ typedef enum OnecatQuantLayout {
 typedef enum OnecatMoeActivation {
   ONECAT_MOE_ACT_SWIGLU = 0,
   ONECAT_MOE_ACT_GEGLU = 1,
-  ONECAT_MOE_ACT_CLAMPED_RELU2 = 2
+  ONECAT_MOE_ACT_CLAMPED_RELU2 = 2,
+  ONECAT_MOE_ACT_SOFTCAP_SWIGLU = 3
 } OnecatMoeActivation;
 
 typedef struct OnecatDeviceInfo {

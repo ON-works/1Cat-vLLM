@@ -322,14 +322,23 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scatter_kernel(
 // 2. Double-Buffered SMEM HMMA884 W13 + SwiGLU/GeGLU (BM=96, BN=64x2, BK=32)
 // ============================================================================
 
-template <bool IsGeglu>
+template <bool IsGeglu, bool IsSoftcap = false>
 __device__ __forceinline__ half2 nvfp4_pf_act_pair(float g0, float g1, float u0,
                                                    float u1, float ep_sc,
-                                                   float swiglu_limit) {
+                                                   float swiglu_limit,
+                                                   float gate_softcap = 0.0f,
+                                                   float up_softcap = 0.0f) {
   g0 *= ep_sc;
   g1 *= ep_sc;
   u0 *= ep_sc;
   u1 *= ep_sc;
+  if constexpr (IsSoftcap) {
+    const float y0 = onecat::sm70::nvfp4_moe_detail::nvfp4_softcapped_swiglu_f32(
+        g0, u0, gate_softcap, up_softcap);
+    const float y1 = onecat::sm70::nvfp4_moe_detail::nvfp4_softcapped_swiglu_f32(
+        g1, u1, gate_softcap, up_softcap);
+    return __floats2half2_rn(y0, y1);
+  }
   apply_swiglu_limit(g0, u0, swiglu_limit);
   apply_swiglu_limit(g1, u1, swiglu_limit);
   if constexpr (IsGeglu) {
@@ -350,33 +359,38 @@ __device__ __forceinline__ half2 nvfp4_pf_act_pair(float g0, float g1, float u0,
 
 #include "skinny_moe_nvfp4_prefill_w13.cuh"
 
-template <bool IsGeglu>
+template <bool IsGeglu, bool IsSoftcap = false>
 __device__ __forceinline__ void nvfp4_pf_w13_store_band(
     half (&s_out)[kNvfp4PfTileM][72], const float (&cg)[8],
     const float (&cu)[8], int base_row, int row_a, int nbase, int col_a,
-    int rows_ep, float ep_sc, float swiglu_limit) {
+    int rows_ep, float ep_sc, float swiglu_limit, float gate_softcap = 0.0f,
+    float up_softcap = 0.0f) {
   const int r0 = base_row + row_a;
   const int r2 = r0 + 2;
   if (r0 < rows_ep) {
     *reinterpret_cast<half2*>(&s_out[r0][nbase + col_a]) =
-        nvfp4_pf_act_pair<IsGeglu>(cg[0], cg[1], cu[0], cu[1], ep_sc,
-                                   swiglu_limit);
+        nvfp4_pf_act_pair<IsGeglu, IsSoftcap>(cg[0], cg[1], cu[0], cu[1], ep_sc,
+                                              swiglu_limit, gate_softcap,
+                                              up_softcap);
     *reinterpret_cast<half2*>(&s_out[r0][nbase + col_a + 4]) =
-        nvfp4_pf_act_pair<IsGeglu>(cg[4], cg[5], cu[4], cu[5], ep_sc,
-                                   swiglu_limit);
+        nvfp4_pf_act_pair<IsGeglu, IsSoftcap>(cg[4], cg[5], cu[4], cu[5], ep_sc,
+                                              swiglu_limit, gate_softcap,
+                                              up_softcap);
   }
   if (r2 < rows_ep) {
     *reinterpret_cast<half2*>(&s_out[r2][nbase + col_a]) =
-        nvfp4_pf_act_pair<IsGeglu>(cg[2], cg[3], cu[2], cu[3], ep_sc,
-                                   swiglu_limit);
+        nvfp4_pf_act_pair<IsGeglu, IsSoftcap>(cg[2], cg[3], cu[2], cu[3], ep_sc,
+                                              swiglu_limit, gate_softcap,
+                                              up_softcap);
     *reinterpret_cast<half2*>(&s_out[r2][nbase + col_a + 4]) =
-        nvfp4_pf_act_pair<IsGeglu>(cg[6], cg[7], cu[6], cu[7], ep_sc,
-                                   swiglu_limit);
+        nvfp4_pf_act_pair<IsGeglu, IsSoftcap>(cg[6], cg[7], cu[6], cu[7], ep_sc,
+                                              swiglu_limit, gate_softcap,
+                                              up_softcap);
   }
 }
 
 // S6: scales as six-bit planes (scale_format 1), VEC4 only.
-template <bool Vec4, bool IsGeglu, bool S6>
+template <bool Vec4, bool IsGeglu, bool S6, bool IsSoftcap = false>
 __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, float gscale_host,
@@ -386,7 +400,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
     const int32_t* __restrict__ tile_start,
     const int32_t* __restrict__ tile_count,
     const int32_t* __restrict__ num_tiles, int inter, int K,
-    float swiglu_limit) {
+    float swiglu_limit, float gate_softcap, float up_softcap) {
   static_assert(Vec4 || !S6, "scale planes exist for the VEC4 layout only");
   constexpr int BM = kNvfp4PfTileM;  // 96 (3 x 32-row bands)
   constexpr int BK = 32;
@@ -607,13 +621,13 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
       const int row_a = (lane & 1) + ((lane & 16) ? 4 : 0);
       const int col_a = (lane & 2);
       const int nbase = qp * 8;
-      nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[0], cu[0], m_off0, row_a,
-                                       nbase, col_a, rows_ep, ep_sc,
-                                       swiglu_limit);
+      nvfp4_pf_w13_store_band<IsGeglu, IsSoftcap>(
+          smem.s_out, cg[0], cu[0], m_off0, row_a, nbase, col_a, rows_ep, ep_sc,
+          swiglu_limit, gate_softcap, up_softcap);
       if (valid1) {
-        nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[1], cu[1], m_off1,
-                                         row_a, nbase, col_a, rows_ep, ep_sc,
-                                         swiglu_limit);
+        nvfp4_pf_w13_store_band<IsGeglu, IsSoftcap>(
+            smem.s_out, cg[1], cu[1], m_off1, row_a, nbase, col_a, rows_ep,
+            ep_sc, swiglu_limit, gate_softcap, up_softcap);
       }
     }
   } else {
@@ -682,18 +696,18 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
       const int row_a = (lane & 1) + ((lane & 16) ? 4 : 0);
       const int col_a = (lane & 2);
       const int nbase = wn * 32 + qp * 8;
-      nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[0], cu[0], m_off0, row_a,
-                                       nbase, col_a, rows_ep, ep_sc,
-                                       swiglu_limit);
+      nvfp4_pf_w13_store_band<IsGeglu, IsSoftcap>(
+          smem.s_out, cg[0], cu[0], m_off0, row_a, nbase, col_a, rows_ep, ep_sc,
+          swiglu_limit, gate_softcap, up_softcap);
       if (valid1) {
-        nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[1], cu[1], m_off0 + 32,
-                                         row_a, nbase, col_a, rows_ep, ep_sc,
-                                         swiglu_limit);
+        nvfp4_pf_w13_store_band<IsGeglu, IsSoftcap>(
+            smem.s_out, cg[1], cu[1], m_off0 + 32, row_a, nbase, col_a, rows_ep,
+            ep_sc, swiglu_limit, gate_softcap, up_softcap);
       }
       if (valid2) {
-        nvfp4_pf_w13_store_band<IsGeglu>(smem.s_out, cg[2], cu[2], m_off0 + 64,
-                                         row_a, nbase, col_a, rows_ep, ep_sc,
-                                         swiglu_limit);
+        nvfp4_pf_w13_store_band<IsGeglu, IsSoftcap>(
+            smem.s_out, cg[2], cu[2], m_off0 + 64, row_a, nbase, col_a, rows_ep,
+            ep_sc, swiglu_limit, gate_softcap, up_softcap);
       }
     }
   }
@@ -1144,12 +1158,15 @@ static void configure_nvfp4_prefill_smem_once(int dev_idx) {
       !configured[dev_idx].load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> lock(mu);
     if (!configured[dev_idx].load(std::memory_order_relaxed)) {
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false, false>);
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, false, false>);
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, true, false>);
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, true, false>);
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false, true>);
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, true, true>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false, false, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, false, false, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, true, false, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, true, false, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false, true, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, true, true, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false, false, true>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, false, false, true>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false, true, true>);
       set_max_smem_carveout(nvfp4_pf_w2_smem_kernel<true, false>);
       set_max_smem_carveout(nvfp4_pf_w2_smem_kernel<false, false>);
       set_max_smem_carveout(nvfp4_pf_w2_smem_kernel<true, true>);
@@ -1161,23 +1178,26 @@ static void configure_nvfp4_prefill_smem_once(int dev_idx) {
   }
 }
 
-template <bool Vec4, bool IsGeglu, bool S6>
+template <bool Vec4, bool IsGeglu, bool S6, bool IsSoftcap = false>
 static void launch_w13_k(int32_t max_tiles, dim3 gw13, cudaStream_t cs,
                          const OnecatMoeNvfp4GroupedDesc* d, half* inter_sorted,
                          const int32_t* sorted_tok, const int32_t* tile_exp,
                          const int32_t* tile_start, const int32_t* tile_count,
                          const int32_t* num_tiles_p) {
-  if (try_launch_w13_all_n<Vec4, IsGeglu>(max_tiles, cs, d, inter_sorted,
-                                          sorted_tok, tile_exp, tile_start,
-                                          tile_count, num_tiles_p)) {
-    return;
+  if constexpr (!IsSoftcap) {
+    if (try_launch_w13_all_n<Vec4, IsGeglu>(max_tiles, cs, d, inter_sorted,
+                                            sorted_tok, tile_exp, tile_start,
+                                            tile_count, num_tiles_p)) {
+      return;
+    }
   }
-  nvfp4_pf_w13_smem_kernel<Vec4, IsGeglu, S6><<<gw13, 256, 0, cs>>>(
+  nvfp4_pf_w13_smem_kernel<Vec4, IsGeglu, S6, IsSoftcap><<<gw13, 256, 0, cs>>>(
       static_cast<const uint8_t*>(d->w13_codes),
       static_cast<const uint8_t*>(d->w13_scales), d->w13_gscales,
       d->w13_global_scale_host, static_cast<const half*>(d->hidden_states),
       inter_sorted, sorted_tok, tile_exp, tile_start, tile_count, num_tiles_p,
-      d->intermediate_size, d->hidden_size, d->swiglu_limit);
+      d->intermediate_size, d->hidden_size, d->swiglu_limit, d->gate_softcap,
+      d->up_softcap);
 }
 
 template <bool Vec4>
@@ -1370,21 +1390,28 @@ OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
   const dim3 gw13(static_cast<unsigned>(max_tiles) *
                   static_cast<unsigned>(w13_ny));
   const bool is_geglu = (d->activation == ONECAT_MOE_ACT_GEGLU);
+  const bool is_softcap = (d->activation == ONECAT_MOE_ACT_SOFTCAP_SWIGLU);
   const bool planes = d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES;
   using T = std::true_type;
   using F = std::false_type;
-  auto run = [&](auto vec4, auto geglu, auto s6) {
-    launch_w13_k<vec4(), geglu(), s6()>(max_tiles, gw13, cs, d, inter_sorted,
-                                        sorted_tok, tile_exp, tile_start,
-                                        tile_count, num_tiles_p);
+  auto run = [&](auto vec4, auto geglu, auto s6, auto softcap) {
+    launch_w13_k<vec4(), geglu(), s6(), softcap()>(
+        max_tiles, gw13, cs, d, inter_sorted, sorted_tok, tile_exp, tile_start,
+        tile_count, num_tiles_p);
   };
   // Planes without VEC4 have been rejected above.
   if (!d->vec4_interleaved) {
-    is_geglu ? run(F{}, T{}, F{}) : run(F{}, F{}, F{});
+    if (is_softcap) run(F{}, F{}, F{}, T{});
+    else if (is_geglu) run(F{}, T{}, F{}, F{});
+    else run(F{}, F{}, F{}, F{});
   } else if (planes) {
-    is_geglu ? run(T{}, T{}, T{}) : run(T{}, F{}, T{});
+    if (is_softcap) run(T{}, F{}, T{}, T{});
+    else if (is_geglu) run(T{}, T{}, T{}, F{});
+    else run(T{}, F{}, T{}, F{});
   } else {
-    is_geglu ? run(T{}, T{}, F{}) : run(T{}, F{}, F{});
+    if (is_softcap) run(T{}, F{}, F{}, T{});
+    else if (is_geglu) run(T{}, T{}, F{}, F{});
+    else run(T{}, F{}, F{}, F{});
   }
   st = check_kernel_launch("nvfp4_pf_w13_smem_kernel");
   if (st != ONECAT_OK) return st;

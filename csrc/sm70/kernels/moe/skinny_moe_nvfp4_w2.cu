@@ -39,6 +39,7 @@ using onecat::sm70::nvfp4_moe_detail::nvfp4_load_expert_scale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_u2_safe;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_shared_gate;
+using onecat::sm70::nvfp4_moe_detail::nvfp4_softcapped_swiglu_f32;
 using onecat::sm70::nvfp4_moe_detail::s6_w2_kloop;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_w2_kloop;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_w2_store_hmma;
@@ -647,7 +648,8 @@ __global__ __launch_bounds__(128, 8) void moe_nvfp4_raw_w13_swiglu_kernel(
     const uint8_t* __restrict__ w13_s, const float* __restrict__ w13_gs,
     float gs_host, const int32_t* __restrict__ expert_ids,
     half* __restrict__ inter_slots, int E, int top_k, int H, int I,
-    float swiglu_limit, int32_t activation) {
+    float swiglu_limit, float gate_softcap, float up_softcap,
+    int32_t activation) {
   const int col = static_cast<int>(blockIdx.y) * 4 + (threadIdx.x >> 5);
   const int slot = static_cast<int>(blockIdx.x), lane = threadIdx.x & 31;
   if (col >= I) return;
@@ -676,9 +678,14 @@ __global__ __launch_bounds__(128, 8) void moe_nvfp4_raw_w13_swiglu_kernel(
   ga = warp_reduce_sum(ga) * gsc;
   ua = warp_reduce_sum(ua) * gsc;
   if (lane == 0) {
-    apply_swiglu_limit(ga, ua, swiglu_limit);
-    inter_slots[static_cast<size_t>(slot) * I + col] =
-        __float2half_rn(moe_gated_act_f32(ga, ua, activation));
+    float out_v;
+    if (activation == ONECAT_MOE_ACT_SOFTCAP_SWIGLU) {
+      out_v = nvfp4_softcapped_swiglu_f32(ga, ua, gate_softcap, up_softcap);
+    } else {
+      apply_swiglu_limit(ga, ua, swiglu_limit);
+      out_v = moe_gated_act_f32(ga, ua, activation);
+    }
+    inter_slots[static_cast<size_t>(slot) * I + col] = __float2half_rn(out_v);
   }
 }
 
@@ -973,7 +980,8 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
       (d->layout != ONECAT_LAYOUT_NVFP4_RAW &&
        d->layout != ONECAT_LAYOUT_NVFP4_QPN2) ||
       (d->activation != ONECAT_MOE_ACT_SWIGLU &&
-       d->activation != ONECAT_MOE_ACT_GEGLU)) {
+       d->activation != ONECAT_MOE_ACT_GEGLU &&
+       d->activation != ONECAT_MOE_ACT_SOFTCAP_SWIGLU)) {
     onecat::detail::set_last_error("nvfp4_grouped: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1014,7 +1022,7 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
         static_cast<const uint8_t*>(d->w13_codes),
         static_cast<const uint8_t*>(d->w13_scales), d->w13_gscales,
         d->w13_global_scale_host, d->expert_ids, inter, E, tk, H, I,
-        d->swiglu_limit, act_mode);
+        d->swiglu_limit, d->gate_softcap, d->up_softcap, act_mode);
     OnecatStatus st = check_kernel_launch("moe_nvfp4_raw_w13_swiglu_kernel");
     if (st != ONECAT_OK) return st;
     moe_nvfp4_raw_w2_reduce_kernel<<<
@@ -1141,6 +1149,8 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
       w13.swiglu_limit = d->swiglu_limit;
       w13.vec4_interleaved = d->vec4_interleaved;
       w13.scale_format = d->scale_format;
+      w13.gate_softcap = d->gate_softcap;
+      w13.up_softcap = d->up_softcap;
       OnecatStatus half_st = launch_skinny_nvfp4_w13_ex(&w13, act_mode, on);
       if (half_st != ONECAT_OK) return half_st;
 

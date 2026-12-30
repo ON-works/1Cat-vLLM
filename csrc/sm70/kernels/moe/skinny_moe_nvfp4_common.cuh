@@ -23,11 +23,22 @@ using onecat::sm70::fp8_e4m3_to_half2_pow7_dup;
 using onecat::sm70::moe_gated_act_f32;
 using onecat::sm70::qpn2_col_from_lane;
 using onecat::sm70::qpn2_lane_from_col;
+using onecat::sm70::sigmoid_f32;
 using onecat::sm70::silu_f32;
 using onecat::sm70::warp_reduce_sum;
 using onecat::sm70::skinny_moe_detail::apply_swiglu_limit;
 using onecat::sm70::wload::decode_fp8_scale_pair_pow7;
 using onecat::sm70::wload::mma_k16_nvfp4_qpn2;
+
+// Exact softcapped SwiGLU matching moe_softcap_swiglu.cu:
+// sigmoid_f32(g) MUST use uncapped `g`, not `gf`.
+__device__ __forceinline__ float nvfp4_softcapped_swiglu_f32(float g, float u,
+                                                             float gate_cap,
+                                                             float up_cap) {
+  const float gf = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
+  const float uf = (up_cap > 0.0f) ? (up_cap * tanhf(u / up_cap)) : u;
+  return gf * sigmoid_f32(g) * uf;
+}
 
 __device__ __forceinline__ uint32_t nvfp4_pack_qpn2_word(uint32_t w) {
   return (w & 0x0000000Fu) | ((w & 0x00000F00u) >> 4) |
@@ -102,8 +113,8 @@ __device__ __forceinline__ void nvfp4_w13_flush_half_rows(
     float (&cs)[8][256], const float cg[8], const float cu[8], bool write_lanes,
     int warp, int lane, int tid, int c0_swz, int c4_swz, int tile_col,
     int inter_size, const int* __restrict__ perm, int slot_base, int row_off,
-    int rows_cur, float ep_scale, float swiglu_limit, int32_t activation,
-    half* __restrict__ inter_slots) {
+    int rows_cur, float ep_scale, float swiglu_limit, float gate_softcap,
+    float up_softcap, int32_t activation, half* __restrict__ inter_slots) {
   if (write_lanes) {
     const int r0 = lane & 1, r2 = r0 + 2;
     auto st2 = [&](int off, float a, float b) {
@@ -129,9 +140,15 @@ __device__ __forceinline__ void nvfp4_w13_flush_half_rows(
       vu += cs[w][128 + idx_g];
     }
     float gf = vg * ep_scale, uf = vu * ep_scale;
-    apply_swiglu_limit(gf, uf, swiglu_limit);
+    float out_v;
+    if (activation == ONECAT_MOE_ACT_SOFTCAP_SWIGLU) {
+      out_v = nvfp4_softcapped_swiglu_f32(gf, uf, gate_softcap, up_softcap);
+    } else {
+      apply_swiglu_limit(gf, uf, swiglu_limit);
+      out_v = moe_gated_act_f32(gf, uf, activation);
+    }
     inter_slots[static_cast<size_t>(out_slot) * inter_size + tile_col + lane] =
-        __float2half_rn(moe_gated_act_f32(gf, uf, activation));
+        __float2half_rn(out_v);
   }
 }
 
@@ -139,17 +156,18 @@ __device__ __forceinline__ void nvfp4_w13_flush_8rows(
     float (&cs)[8][256], const float cg[8], const float cu[8], int warp,
     int lane, int tid, int c0_swz, int c4_swz, int tile_col, int inter_size,
     const int* __restrict__ perm, int slot_base, int rows_cur, float ep_scale,
-    float swiglu_limit, int32_t activation, half* __restrict__ inter_slots) {
+    float swiglu_limit, float gate_softcap, float up_softcap,
+    int32_t activation, half* __restrict__ inter_slots) {
   nvfp4_w13_flush_half_rows(cs, cg, cu, lane < 16, warp, lane, tid, c0_swz,
                             c4_swz, tile_col, inter_size, perm, slot_base, 0,
-                            rows_cur, ep_scale, swiglu_limit, activation,
-                            inter_slots);
+                            rows_cur, ep_scale, swiglu_limit, gate_softcap,
+                            up_softcap, activation, inter_slots);
   if (rows_cur > 4) {
     __syncthreads();
     nvfp4_w13_flush_half_rows(cs, cg, cu, lane >= 16, warp, lane, tid, c0_swz,
                               c4_swz, tile_col, inter_size, perm, slot_base, 4,
-                              rows_cur, ep_scale, swiglu_limit, activation,
-                              inter_slots);
+                              rows_cur, ep_scale, swiglu_limit, gate_softcap,
+                              up_softcap, activation, inter_slots);
   }
 }
 

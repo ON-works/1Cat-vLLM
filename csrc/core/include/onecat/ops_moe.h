@@ -407,6 +407,8 @@ typedef struct OnecatMoeSkinnyNvfp4W13Desc {
   float swiglu_limit;          // <= 0 disables clamp
   bool vec4_interleaved;       // true = VEC4 gate+up interleaved layout
   int32_t scale_format;        // ONECAT_NVFP4_SCALES_* of w13_qscales
+  float gate_softcap;          // <= 0 disables gate tanh softcap (SOFTCAP_SWIGLU)
+  float up_softcap;            // <= 0 disables up tanh softcap (SOFTCAP_SWIGLU)
 } OnecatMoeSkinnyNvfp4W13Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
@@ -478,8 +480,10 @@ typedef struct OnecatMoeNvfp4GroupedDesc {
   OnecatQuantLayout layout;       // NVFP4_RAW or NVFP4_QPN2
   bool vec4_interleaved;          // true = VEC4 QPN2 layout for W13 & W2
   const float* per_expert_scale;  // Optional [num_experts] FP32 (NULL => 1.0f)
-  OnecatMoeActivation activation; // 0 = SwiGLU, 1 = GeGLU (gelu_tanh)
+  OnecatMoeActivation activation; // 0 = SwiGLU, 1 = GeGLU (gelu_tanh), 3 = Softcap SwiGLU
   int32_t scale_format;           // ONECAT_NVFP4_SCALES_* of w13_scales and w2_scales
+  float gate_softcap;             // <= 0 disables gate tanh softcap (SOFTCAP_SWIGLU)
+  float up_softcap;               // <= 0 disables up tanh softcap (SOFTCAP_SWIGLU)
 } OnecatMoeNvfp4GroupedDesc;
 
 OnecatStatus onecat_moe_nvfp4_grouped_forward(

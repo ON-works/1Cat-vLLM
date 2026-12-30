@@ -162,7 +162,8 @@ void skinny_moe_nvfp4_w13_vec4_kernel(
     const half* __restrict__ x, half* __restrict__ inter_slots,
     const int* __restrict__ perm, const int* __restrict__ gids,
     const int* __restrict__ goff, int H, int N_half, int top_k,
-    float swiglu_limit, int32_t activation, int z_shift) {
+    float swiglu_limit, float gate_softcap, float up_softcap,
+    int32_t activation, int z_shift) {
   __shared__ Nvfp4W13Smem smem;
   const int by = static_cast<int>(blockIdx.y);
   const int grp = by >> z_shift;
@@ -204,7 +205,7 @@ void skinny_moe_nvfp4_w13_vec4_kernel(
     nvfp4_w13_flush_8rows(smem.cs, cg, cu, warp, lane, tid, col0 ^ swz,
                           (col0 + 4) ^ swz, static_cast<int>(blockIdx.x) * 32,
                           N_half, perm, slot_base, rows, ep_sc, swiglu_limit,
-                          activation, inter_slots);
+                          gate_softcap, up_softcap, activation, inter_slots);
   };
 
   if constexpr (MODE == 0) {
@@ -391,7 +392,8 @@ __global__ __launch_bounds__(256, 3) void skinny_moe_nvfp4_w13_generic_kernel(
     const half* __restrict__ x, half* __restrict__ inter_slots,
     const int* __restrict__ perm, const int* __restrict__ gids,
     const int* __restrict__ goff, int hidden_size, int inter_size, int top_k,
-    float swiglu_limit, int32_t activation) {
+    float swiglu_limit, float gate_softcap, float up_softcap,
+    int32_t activation) {
   __shared__ Nvfp4W13Smem smem;
   const int tile = static_cast<int>(blockIdx.x);
   const int grp = static_cast<int>(blockIdx.y);
@@ -422,7 +424,8 @@ __global__ __launch_bounds__(256, 3) void skinny_moe_nvfp4_w13_generic_kernel(
                                     lane);
     nvfp4_w13_flush_8rows(smem.cs, cg, cu, warp, lane, tid, c0_swz, c4_swz,
                           tile * 32, inter_size, perm, beg + base, rows, ep_sc,
-                          swiglu_limit, activation, inter_slots);
+                          swiglu_limit, gate_softcap, up_softcap, activation,
+                          inter_slots);
   }
 }
 
@@ -456,6 +459,7 @@ constexpr W13Vec4Variant w13_vec4_variant() {
 // top-8 specialisation spills two registers with planes (lmem must stay 0).
 constexpr W13Vec4Variant kW13Vec4Variants[] = {
     w13_vec4_variant<8, 8, ONECAT_NVFP4_SCALES_FP8>(),
+    w13_vec4_variant<9, 8, ONECAT_NVFP4_SCALES_FP8>(),
     w13_vec4_variant<10, 10, ONECAT_NVFP4_SCALES_FP8>(),
     w13_vec4_variant<0, 0, ONECAT_NVFP4_SCALES_S6_PLANES>(),
     w13_vec4_variant<0, 0, ONECAT_NVFP4_SCALES_FP8>()};
@@ -479,20 +483,20 @@ inline OnecatStatus launch_nvfp4_w13_vec4_dispatch(
     const uint8_t* qc, const uint8_t* qs, const float* gs, float gs_host,
     const half* x, half* inter, const int* perm, const int* gids,
     const int* goff, int H, int I, int tk, float swiglu_limit,
-    int32_t activation, cudaStream_t cs) {
+    float gate_softcap, float up_softcap, int32_t activation,
+    cudaStream_t cs) {
   if (num_tokens <= 8) {
     const W13Vec4Kernel kernel = variant.one_row_pass;
-    kernel<<<grid, kW13Vec4Threads, 0, cs>>>(qc, qs, gs, gs_host, x, inter,
-                                             perm, gids, goff, H, I, tk,
-                                             swiglu_limit, activation, 0);
+    kernel<<<grid, kW13Vec4Threads, 0, cs>>>(
+        qc, qs, gs, gs_host, x, inter, perm, gids, goff, H, I, tk,
+        swiglu_limit, gate_softcap, up_softcap, activation, 0);
   } else {
     const int z_shift = w13_z_shift(num_tokens);
     const dim3 grid_z(grid.x, grid.y << z_shift, 1u);
     const W13Vec4Kernel kernel = variant.row_reuse;
-    kernel<<<grid_z, kW13Vec4Threads, 0, cs>>>(qc, qs, gs, gs_host, x, inter,
-                                               perm, gids, goff, H, I, tk,
-                                               swiglu_limit, activation,
-                                               z_shift);
+    kernel<<<grid_z, kW13Vec4Threads, 0, cs>>>(
+        qc, qs, gs, gs_host, x, inter, perm, gids, goff, H, I, tk,
+        swiglu_limit, gate_softcap, up_softcap, activation, z_shift);
   }
   return check_kernel_launch("skinny_moe_nvfp4_w13_vec4_kernel");
 }
@@ -542,7 +546,8 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
       I <= 0 || (I % 32) != 0 || (H % 16) != 0 ||
       (d->vec4_interleaved && (H % 32) != 0) ||
       (activation != ONECAT_MOE_ACT_SWIGLU &&
-       activation != ONECAT_MOE_ACT_GEGLU)) {
+       activation != ONECAT_MOE_ACT_GEGLU &&
+       activation != ONECAT_MOE_ACT_SOFTCAP_SWIGLU)) {
     onecat::detail::set_last_error("nvfp4_w13: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -571,16 +576,19 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
     return launch_nvfp4_w13_vec4_dispatch(
         w13_vec4_variant_for(H, tk, d->scale_format), grid, d->num_tokens, qc, qs,
         d->w13_gscales, d->w13_global_scale_host, x, inter, d->perm, d->gids,
-        d->goff, H, I, tk, d->swiglu_limit, activation, cs);
+        d->goff, H, I, tk, d->swiglu_limit, d->gate_softcap, d->up_softcap,
+        activation, cs);
   }
   if (d->vec4_interleaved) {
     skinny_moe_nvfp4_w13_generic_kernel<true><<<grid, 256, 0, cs>>>(
         qc, qs, d->w13_gscales, d->w13_global_scale_host, x, inter, d->perm,
-        d->gids, d->goff, H, I, tk, d->swiglu_limit, activation);
+        d->gids, d->goff, H, I, tk, d->swiglu_limit, d->gate_softcap,
+        d->up_softcap, activation);
   } else {
     skinny_moe_nvfp4_w13_generic_kernel<false><<<grid, 256, 0, cs>>>(
         qc, qs, d->w13_gscales, d->w13_global_scale_host, x, inter, d->perm,
-        d->gids, d->goff, H, I, tk, d->swiglu_limit, activation);
+        d->gids, d->goff, H, I, tk, d->swiglu_limit, d->gate_softcap,
+        d->up_softcap, activation);
   }
   return check_kernel_launch("skinny_moe_nvfp4_w13_generic_kernel");
 }
