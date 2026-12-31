@@ -397,17 +397,19 @@ mod tests {
         use super::super::buffers::df_kv_buffer_layout;
         // QFN TP4: two 128-dim KV heads per rank.
         let block = |codec| df_block_bytes(16, 2, 128, codec);
-        assert_eq!(block(KvCodecKind::Fp16), (8_192, 0));
-        assert_eq!(block(KvCodecKind::Int8PerTokenHead), (4_096, 128));
-        assert_eq!(block(KvCodecKind::Fp8E4m3), (4_096, 128));
-        assert_eq!(block(KvCodecKind::Tq4Nc), (4_096, 128));
-        for codec in [KvCodecKind::Fp16, KvCodecKind::Tq4Nc] {
+        // Sliding-ring DFlash2 always resolves to FP16 to preserve fused Volta kernels.
+        for codec in [
+            KvCodecKind::Fp16,
+            KvCodecKind::Int8PerTokenHead,
+            KvCodecKind::Fp8E4m3,
+            KvCodecKind::Tq4Nc,
+        ] {
+            assert_eq!(block(codec), (8_192, 0));
             let (data, scale) = block(codec);
-            let (total, at, scales) =
+            let (total, _at, scales) =
                 df_kv_buffer_layout(521, 16, 2, 128, effective_df_kv_codec(codec));
             assert_eq!(scales, 521 * scale);
-            assert_eq!(total, if scale == 0 { 521 * data } else { at + scales });
-            assert!(scale == 0 || at == (521 * data).next_multiple_of(256));
+            assert_eq!(total, 521 * data);
         }
     }
 }

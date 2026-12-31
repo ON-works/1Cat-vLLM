@@ -417,9 +417,10 @@ fn compute_qwen4_kv_block_bytes(
         (qsa_layers + mtp_kv_layers as u64) * block as u64
     });
     let (spec_kv_bytes, df_kv_bytes) = if has_dflash2 {
-        // Use the canonical architecture-level draft KV codec policy (`Tq4Nc -> Int8PerTokenHead`).
+        // Per-block DFlash2 KV cost applies only to the unringed path (sliding-ring
+        // subtracts `df_kv_bytes` and reserves a fixed FP16 ring separately).
         let df_codec =
-            crate::host_kv_budget::resolve_dflash2_draft_kv_codec(config.kv_codec, true, false);
+            crate::host_kv_budget::resolve_dflash2_draft_kv_codec(config.kv_codec, false, false);
         let (df_layers, df_kv_total, df_hd) =
             df_kv_geom.unwrap_or((5, model_cfg.num_key_value_heads, 128));
         let df_local_kv = (df_kv_total / config.tp_size.max(1)).max(1) as u64;

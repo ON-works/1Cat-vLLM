@@ -38,6 +38,7 @@ mod ple_lock;
 mod ple_prefetch;
 mod prefill_lane;
 mod qsa;
+mod qsa_dispatch;
 mod qsa_prefill;
 mod qsa_select;
 mod qsa_whole;

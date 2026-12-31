@@ -26,8 +26,10 @@ __device__ unsigned g_qsa_sparse_h1_bar_epoch[kQsaDenseMaxGroups];
 
 struct QsaSparseH1Args {
   const __half* q;
-  const __half* kc;
-  const __half* vc;
+  const void* kc;
+  const void* vc;
+  const float* ks;
+  const float* vs;
   const int32_t* block_table;
   const int32_t* seq_lens;
   const int32_t* query_positions;
@@ -288,6 +290,58 @@ struct __align__(16) QsaSparseH1M8W8Smem {
 static_assert(sizeof(QsaSparseH1M8W8Smem) <= 32768,
               "QsaSparseH1M8W8Smem must fit in 32 KiB for 2 CTAs/SM & 64K L1");
 
+template <OnecatKvCodec kCodec>
+__device__ __forceinline__ uint4 qs_load_kv8(const void* cache,
+                                             const float* scales,
+                                             int64_t elem_off,
+                                             int64_t slot_h) {
+  if constexpr (kCodec == ONECAT_KV_FP16) {
+    return __ldg(reinterpret_cast<const uint4*>(
+        static_cast<const __half*>(cache) + elem_off));
+  } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+    const float sc = (scales != nullptr) ? __ldg(scales + slot_h) : 1.0f;
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+        static_cast<const uint8_t*>(cache) + elem_off));
+    const half2 h0 = __floats2half2_rn(
+        static_cast<float>(static_cast<int8_t>(raw.x & 0xFFu)) * sc,
+        static_cast<float>(static_cast<int8_t>((raw.x >> 8) & 0xFFu)) * sc);
+    const half2 h1 = __floats2half2_rn(
+        static_cast<float>(static_cast<int8_t>((raw.x >> 16) & 0xFFu)) * sc,
+        static_cast<float>(static_cast<int8_t>((raw.x >> 24) & 0xFFu)) * sc);
+    const half2 h2 = __floats2half2_rn(
+        static_cast<float>(static_cast<int8_t>(raw.y & 0xFFu)) * sc,
+        static_cast<float>(static_cast<int8_t>((raw.y >> 8) & 0xFFu)) * sc);
+    const half2 h3 = __floats2half2_rn(
+        static_cast<float>(static_cast<int8_t>((raw.y >> 16) & 0xFFu)) * sc,
+        static_cast<float>(static_cast<int8_t>((raw.y >> 24) & 0xFFu)) * sc);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                      *reinterpret_cast<const uint32_t*>(&h1),
+                      *reinterpret_cast<const uint32_t*>(&h2),
+                      *reinterpret_cast<const uint32_t*>(&h3));
+  } else {
+    const float sc = (scales != nullptr) ? __ldg(scales + slot_h) : 1.0f;
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+        static_cast<const uint8_t*>(cache) + elem_off));
+    const half2 h0 = __floats2half2_rn(
+        fp8_e4m3fn_to_f32(static_cast<uint8_t>(raw.x & 0xFFu)) * sc,
+        fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.x >> 8) & 0xFFu)) * sc);
+    const half2 h1 = __floats2half2_rn(
+        fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.x >> 16) & 0xFFu)) * sc,
+        fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.x >> 24) & 0xFFu)) * sc);
+    const half2 h2 = __floats2half2_rn(
+        fp8_e4m3fn_to_f32(static_cast<uint8_t>(raw.y & 0xFFu)) * sc,
+        fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.y >> 8) & 0xFFu)) * sc);
+    const half2 h3 = __floats2half2_rn(
+        fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.y >> 16) & 0xFFu)) * sc,
+        fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.y >> 24) & 0xFFu)) * sc);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                      *reinterpret_cast<const uint32_t*>(&h1),
+                      *reinterpret_cast<const uint32_t*>(&h2),
+                      *reinterpret_cast<const uint32_t*>(&h3));
+  }
+}
+
+template <OnecatKvCodec kCodec>
 __global__ __launch_bounds__(256, 2) void qsa_sparse_m8_h1_page16_tc_kernel(
     QsaSparseH1Args a) {
   __shared__ QsaSparseH1M8W8Smem sm;
@@ -351,24 +405,24 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_m8_h1_page16_tc_kernel(
         (lp0 >= 0 && lp0 < a.stab) ? static_cast<int64_t>(__ldg(bt + lp0)) : -1;
     const int64_t p1 =
         (lp1 >= 0 && lp1 < a.stab) ? static_cast<int64_t>(__ldg(bt + lp1)) : -1;
-    const __half* k0_base =
-        (p0 >= 0) ? (a.kc + p0 * a.sk_block + k_head_off + c8) : nullptr;
-    const __half* v0_base =
-        (p0 >= 0) ? (a.vc + p0 * a.sv_block + v_head_off + c8) : nullptr;
-    const __half* k1_base =
-        (p1 >= 0) ? (a.kc + p1 * a.sk_block + k_head_off + c8) : nullptr;
-    const __half* v1_base =
-        (p1 >= 0) ? (a.vc + p1 * a.sv_block + v_head_off + c8) : nullptr;
+    const int64_t k0_off = (p0 >= 0) ? (p0 * a.sk_block + k_head_off + c8) : -1;
+    const int64_t v0_off = (p0 >= 0) ? (p0 * a.sv_block + v_head_off + c8) : -1;
+    const int64_t k1_off = (p1 >= 0) ? (p1 * a.sk_block + k_head_off + c8) : -1;
+    const int64_t v1_off = (p1 >= 0) ? (p1 * a.sv_block + v_head_off + c8) : -1;
 #pragma unroll
     for (int32_t g = 0; g < 4; ++g) {
       const int32_t off = (g & 1) * 8 + warp;
       const int32_t lp = (g < 2) ? lp0 : lp1;
+      const int64_t pb = (g < 2) ? p0 : p1;
       const int32_t key_pos = lp * 16 + off;
-      const __half* kp = (g < 2) ? k0_base : k1_base;
-      const __half* vp = (g < 2) ? v0_base : v1_base;
-      if (lp >= 0 && kp != nullptr && key_pos < seq_len) {
-        rk[g] = __ldg(reinterpret_cast<const uint4*>(kp + off * a.sk_tok));
-        rv[g] = __ldg(reinterpret_cast<const uint4*>(vp + off * a.sv_tok));
+      const int64_t k_base_off = (g < 2) ? k0_off : k1_off;
+      const int64_t v_base_off = (g < 2) ? v0_off : v1_off;
+      if (lp >= 0 && pb >= 0 && key_pos < seq_len) {
+        const int64_t slot_h = (pb * 16 + off) * a.HK + kvh;
+        rk[g] = qs_load_kv8<kCodec>(a.kc, a.ks, k_base_off + off * a.sk_tok,
+                                    slot_h);
+        rv[g] = qs_load_kv8<kCodec>(a.vc, a.vs, v_base_off + off * a.sv_tok,
+                                    slot_h);
       } else {
         rk[g] = make_uint4(0u, 0u, 0u, 0u);
         rv[g] = make_uint4(0u, 0u, 0u, 0u);
@@ -908,6 +962,25 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_m8_h1_page16_tc_kernel(
 }
 
 
+template <OnecatKvCodec kCodec>
+void launch_qsa_sparse_h1_typed(const QsaSparseH1Args& a, dim3 grid_tc,
+                                int target_dev, cudaStream_t cu_stream) {
+  static std::atomic<uint32_t> s_sparse_h1_mask{0u};
+  const uint32_t dev_bit =
+      (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
+  if (dev_bit != 0u &&
+      (s_sparse_h1_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
+    // 64 KiB SMEM + 64 KiB L1 -> guarantees 2 CTAs/SM for CoopMerge while
+    // maximizing L1 cache for KV reads!
+    if (cudaFuncSetAttribute(qsa_sparse_m8_h1_page16_tc_kernel<kCodec>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             66) == cudaSuccess) {
+      s_sparse_h1_mask.fetch_or(dev_bit, std::memory_order_release);
+    }
+  }
+  qsa_sparse_m8_h1_page16_tc_kernel<kCodec><<<grid_tc, 256, 0, cu_stream>>>(a);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -926,13 +999,21 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
   if (desc->num_seqs == 0 || desc->num_tokens == 0) {
     return ONECAT_OK;
   }
-  if (desc->head_dim != 256 || desc->block_size != 16 ||
-      desc->kv_codec != ONECAT_KV_FP16 || desc->num_q_heads <= 0 ||
-      desc->num_kv_heads <= 0 ||
+  const bool codec_ok = (desc->kv_codec == ONECAT_KV_FP16) ||
+                        (desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ||
+                        (desc->kv_codec == ONECAT_KV_FP8_E4M3);
+  if (desc->head_dim != 256 || desc->block_size != 16 || !codec_ok ||
+      desc->num_q_heads <= 0 || desc->num_kv_heads <= 0 ||
       (desc->num_q_heads % (desc->num_kv_heads * 4)) != 0) {
     onecat::detail::set_last_error(
-        "onecat_qsa_sparse_decode_gated: requires D=256 FP16 page16 gqa%4==0");
+        "onecat_qsa_sparse_decode_gated: requires D=256 FP16/INT8/FP8 page16 gqa%4==0");
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (desc->kv_codec != ONECAT_KV_FP16 &&
+      (desc->k_scales == nullptr || desc->v_scales == nullptr)) {
+    onecat::detail::set_last_error(
+        "onecat_qsa_sparse_decode_gated: quantized KV requires k_scales/v_scales");
+    return ONECAT_ERR_INVALID_ARG;
   }
 
   const int target_dev = (sess != nullptr)
@@ -1013,19 +1094,6 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
     }
     if (meta_bytes + static_cast<size_t>(eff_splits) * per_split_bytes + 512u <=
         desc->workspace_bytes) {
-      static std::atomic<uint32_t> s_sparse_h1_mask{0u};
-      const uint32_t dev_bit =
-          (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-      if (dev_bit != 0u &&
-          (s_sparse_h1_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
-        // 64 KiB SMEM + 64 KiB L1 -> guarantees 2 CTAs/SM for CoopMerge (160
-        // resident CTAs) while maximizing L1 cache for KV reads!
-        if (cudaFuncSetAttribute(qsa_sparse_m8_h1_page16_tc_kernel,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout,
-                                 66) == cudaSuccess) {
-          s_sparse_h1_mask.fetch_or(dev_bit, std::memory_order_release);
-        }
-      }
       auto* base = static_cast<uint8_t*>(desc->workspace);
       int32_t* u_pages = reinterpret_cast<int32_t*>(base);
       uint8_t* u_mask = base + u_pages_bytes;
@@ -1050,8 +1118,10 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
 
       QsaSparseH1Args a{};
       a.q = static_cast<const __half*>(desc->q);
-      a.kc = static_cast<const __half*>(desc->k_cache);
-      a.vc = static_cast<const __half*>(desc->v_cache);
+      a.kc = desc->k_cache;
+      a.vc = desc->v_cache;
+      a.ks = static_cast<const float*>(desc->k_scales);
+      a.vs = static_cast<const float*>(desc->v_scales);
       a.block_table = desc->block_table;
       a.seq_lens = desc->seq_lens;
       a.query_positions = desc->query_positions;
@@ -1088,12 +1158,26 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
       const dim3 grid_tc(static_cast<unsigned int>(desc->num_q_heads),
                          static_cast<unsigned int>(eff_splits),
                          static_cast<unsigned int>(desc->num_seqs));
-      qsa_sparse_m8_h1_page16_tc_kernel<<<grid_tc, 256, 0, cu_stream>>>(a);
+      if (desc->kv_codec == ONECAT_KV_FP16) {
+        launch_qsa_sparse_h1_typed<ONECAT_KV_FP16>(a, grid_tc, target_dev,
+                                                   cu_stream);
+      } else if (desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+        launch_qsa_sparse_h1_typed<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
+            a, grid_tc, target_dev, cu_stream);
+      } else {
+        launch_qsa_sparse_h1_typed<ONECAT_KV_FP8_E4M3>(a, grid_tc, target_dev,
+                                                       cu_stream);
+      }
       return onecat::detail::check_cuda(
           cudaGetLastError(), "onecat_qsa_sparse_decode_gated(m8_h1_tc)");
     }
   }
 
+  if (desc->kv_codec != ONECAT_KV_FP16) {
+    onecat::detail::set_last_error(
+        "onecat_qsa_sparse_decode_gated: quantized fallback unsupported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   return onecat::qsa_detail::launch_qsa_sparse_decode_gated_page16_fallback(
       desc, q_gate, min_sparse_kv_len, cu_stream);
 }

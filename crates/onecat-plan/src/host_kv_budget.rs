@@ -167,9 +167,15 @@ pub const fn resolve_dflash2_draft_kv_codec(
     uses_sliding_ring: bool,
     host_backed: bool,
 ) -> KvCodecKind {
+    // Sliding-ring DFlash2 draft KV is fixed-size (0 B/vblock, ~66 MiB FP16 across 5 layers):
+    // keeping it FP16 preserves the 2-launch fused 5-layer QPN8 ctx-KV path and spec_paged_gqa_fp16
+    // regardless of the main model's KV codec (INT8 / FP8 / TQ4-NC).
+    if uses_sliding_ring {
+        return KvCodecKind::Fp16;
+    }
     match target {
         KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
-        KvCodecKind::Fp16 if host_backed && !uses_sliding_ring => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::Fp16 if host_backed => KvCodecKind::Int8PerTokenHead,
         _ => target,
     }
 }
@@ -590,10 +596,17 @@ mod tests {
             Int8PerTokenHead
         );
 
-        // DFlash2: keep FP16 on sliding ring (0 B/vblock, preserves fused Volta kernels) or
-        // GPU-only pools; auto-compress FP16 -> INT8 when unringed behind a host-backed pool.
+        // DFlash2: keep FP16 on sliding ring (0 B/vblock, preserves fused Volta kernels across
+        // ALL target KV codecs) or GPU-only FP16 pools; auto-compress FP16 -> INT8 when unringed
+        // behind a host-backed pool.
         assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, true, true), Fp16);
         assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, true, false), Fp16);
+        assert_eq!(
+            resolve_dflash2_draft_kv_codec(Int8PerTokenHead, true, false),
+            Fp16
+        );
+        assert_eq!(resolve_dflash2_draft_kv_codec(Fp8E4m3, true, false), Fp16);
+        assert_eq!(resolve_dflash2_draft_kv_codec(Tq4Nc, true, false), Fp16);
         assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, false, false), Fp16);
         assert_eq!(
             resolve_dflash2_draft_kv_codec(Fp16, false, true),
@@ -604,7 +617,7 @@ mod tests {
             Fp8E4m3
         );
         assert_eq!(
-            resolve_dflash2_draft_kv_codec(Tq4Nc, true, false),
+            resolve_dflash2_draft_kv_codec(Tq4Nc, false, false),
             Int8PerTokenHead
         );
     }

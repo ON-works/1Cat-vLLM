@@ -443,7 +443,8 @@ pub(super) fn attach_dflash2_kv_caches(
         anyhow::anyhow!("attach_dflash2_kv_caches called after sharing Qwen4DFlash2Shared")
     })?;
     let eff_blocks = layout.map_or(total_kv_blocks, |l| l.blocks());
-    let df_kv_codec = super::buffers::effective_df_kv_codec(kv_codec);
+    let df_kv_codec =
+        onecat_plan::resolve_dflash2_draft_kv_codec(kv_codec, layout.is_some(), false);
     let (df_kv_bytes, df_scale_off, df_scale_bytes) = super::buffers::df_kv_buffer_layout(
         eff_blocks,
         block_size as usize,

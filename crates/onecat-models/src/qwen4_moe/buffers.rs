@@ -101,7 +101,8 @@ pub(super) fn alloc_kv_and_gdn_caches(
 
     let dcp_size = plan.dcp_size.max(1);
     let dcp_rank = plan.dcp_rank(rank);
-    let df_kv_codec = effective_df_kv_codec(plan.kv_codec);
+    // Per-block DFlash2 KV cost applies only when the sliding ring is inactive.
+    let df_kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(plan.kv_codec, false, false);
     let df_kv_per_block = super::types::df_kv_per_block_bytes(
         df_meta_early,
         block_size as usize,

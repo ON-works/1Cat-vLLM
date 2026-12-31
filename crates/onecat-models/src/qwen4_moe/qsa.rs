@@ -491,9 +491,47 @@ impl Qwen4ExecView<'_> {
         let can_union_prefill = num_tokens >= 32
             && sh.head_dim == 256
             && sh.kv_arena.block_size == 16
-            && super::mtp_forward::mtp_attn::qsa_kv_supports_union_prefill(sh.kv_arena.kv_codec)
+            && super::qsa_dispatch::qsa_kv_supports_union_prefill(sh.kv_arena.kv_codec)
             && (sh.local_q_heads % (sh.local_kv_heads * 4)) == 0
             && sh.qsa_topk_num_pages <= 192;
+        let can_union_sparse_decode = super::qsa_dispatch::qsa_union_sparse_decode_ok(
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            sh.head_dim,
+            sh.kv_arena.block_size,
+            sh.kv_arena.kv_codec,
+            sh.local_q_heads,
+            sh.local_kv_heads,
+            sh.qsa_topk_num_pages,
+        );
+
+        let run_dense_g4 = |attn_bt: DevicePtr, max_dense_kv_len: i32| {
+            ops_attn::qsa_dense_decode_g4_m8_fp16(
+                &OnecatQsaDenseDecodeDesc {
+                    q: sc.d_qkv.as_ptr(),
+                    k_cache: kv.k_cache.as_ptr(),
+                    v_cache: kv.v_cache.as_ptr(),
+                    block_table: attn_bt.as_typed_ptr::<i32>(),
+                    token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
+                    seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
+                    query_positions: ptrs.positions.as_typed_ptr::<i32>(),
+                    q_gate: gate_ptr.as_ptr(),
+                    output: sc.d_attn_out.as_mut_ptr(),
+                    workspace: ws_ptr.as_mut_ptr(),
+                    workspace_bytes: ws_bytes,
+                    num_seqs,
+                    num_tokens,
+                    max_blocks_per_seq,
+                    num_q_heads: sh.local_q_heads,
+                    num_kv_heads: sh.local_kv_heads,
+                    block_size: sh.kv_arena.block_size,
+                    softmax_scale,
+                    max_dense_kv_len,
+                },
+                stream,
+            )
+        };
 
         if let Some(dcp) = self.dcp {
             if use_sparse {
@@ -621,32 +659,7 @@ impl Qwen4ExecView<'_> {
                 )?;
                 let attn_bt = resolve_bt(true)?;
                 sparse_desc.block_table = attn_bt.as_typed_ptr::<i32>();
-                let dense = |max_dense_kv_len| {
-                    ops_attn::qsa_dense_decode_g4_m8_fp16(
-                        &OnecatQsaDenseDecodeDesc {
-                            q: sc.d_qkv.as_ptr(),
-                            k_cache: kv.k_cache.as_ptr(),
-                            v_cache: kv.v_cache.as_ptr(),
-                            block_table: attn_bt.as_typed_ptr::<i32>(),
-                            token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
-                            seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
-                            query_positions: ptrs.positions.as_typed_ptr::<i32>(),
-                            q_gate: gate_ptr.as_ptr(),
-                            output: sc.d_attn_out.as_mut_ptr(),
-                            workspace: ws_ptr.as_mut_ptr(),
-                            workspace_bytes: ws_bytes,
-                            num_seqs,
-                            num_tokens,
-                            max_blocks_per_seq,
-                            num_q_heads: sh.local_q_heads,
-                            num_kv_heads: sh.local_kv_heads,
-                            block_size: sh.kv_arena.block_size,
-                            softmax_scale,
-                            max_dense_kv_len,
-                        },
-                        stream,
-                    )
-                };
+                let dense = |max_dense_kv_len| run_dense_g4(attn_bt, max_dense_kv_len);
                 decode::run_gated_decode(budget, dense, |min_len| {
                     ops_attn::qsa_sparse_decode_gated(sess, &sparse_desc, gate_ptr, min_len, stream)
                 })?;
@@ -669,7 +682,7 @@ impl Qwen4ExecView<'_> {
                     gate_fused = gf;
                 } else {
                     sparse_desc.block_table = resolve_bt(true)?.as_typed_ptr::<i32>();
-                    gate_fused = super::mtp_forward::mtp_attn::run_qsa_union_or_fallback(
+                    gate_fused = super::qsa_dispatch::run_qsa_union_or_fallback(
                         sess,
                         &sparse_desc,
                         gate_ptr,
@@ -698,35 +711,22 @@ impl Qwen4ExecView<'_> {
                     gate_fused = gf;
                 } else {
                     sparse_desc.block_table = resolve_bt(true)?.as_typed_ptr::<i32>();
-                    ops_attn::qsa_sparse_attention(sess, &sparse_desc, stream)?;
+                    if can_union_sparse_decode {
+                        gate_fused = super::qsa_dispatch::run_qsa_sparse_decode_or_fallback(
+                            sess,
+                            &sparse_desc,
+                            gate_ptr,
+                            kv_is_unscaled,
+                            stream,
+                        )?;
+                    } else {
+                        ops_attn::qsa_sparse_attention(sess, &sparse_desc, stream)?;
+                    }
                 }
             }
         } else if can_g4_dense {
             let attn_bt = resolve_bt(false)?;
-            ops_attn::qsa_dense_decode_g4_m8_fp16(
-                &OnecatQsaDenseDecodeDesc {
-                    q: sc.d_qkv.as_ptr(),
-                    k_cache: kv.k_cache.as_ptr(),
-                    v_cache: kv.v_cache.as_ptr(),
-                    block_table: attn_bt.as_typed_ptr::<i32>(),
-                    token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
-                    seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
-                    query_positions: ptrs.positions.as_typed_ptr::<i32>(),
-                    q_gate: gate_ptr.as_ptr(),
-                    output: sc.d_attn_out.as_mut_ptr(),
-                    workspace: ws_ptr.as_mut_ptr(),
-                    workspace_bytes: ws_bytes,
-                    num_seqs,
-                    num_tokens,
-                    max_blocks_per_seq,
-                    num_q_heads: sh.local_q_heads,
-                    num_kv_heads: sh.local_kv_heads,
-                    block_size: sh.kv_arena.block_size,
-                    softmax_scale,
-                    max_dense_kv_len: 0,
-                },
-                stream,
-            )?;
+            run_dense_g4(attn_bt, 0)?;
             gate_fused = true;
         } else {
             let attn_bt = resolve_bt(false)?;

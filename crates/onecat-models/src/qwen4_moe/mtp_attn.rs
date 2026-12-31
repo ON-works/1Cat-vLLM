@@ -19,38 +19,13 @@ use crate::LinearWeight;
 
 use super::super::linear::linear_forward_fast;
 use super::super::mtp_weights::Qwen4MtpShared;
+use super::super::qsa_dispatch::{
+    qsa_kv_supports_union_prefill, qsa_union_sparse_decode_ok, run_qsa_sparse_decode_or_fallback,
+    run_qsa_union_or_fallback,
+};
 use super::super::shared::Qwen4ExecView;
 use super::super::types::{PackedM8Weight, Qwen4AttnWeights, TargetStepPtrs};
 use super::mtp_should_run_qsa_sparse;
-
-#[inline]
-pub(in crate::qwen4_moe) const fn qsa_kv_supports_union_prefill(
-    c: onecat_ops::OnecatKvCodec,
-) -> bool {
-    matches!(
-        c,
-        onecat_ops::OnecatKvCodec::ONECAT_KV_FP16
-            | onecat_ops::OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD
-            | onecat_ops::OnecatKvCodec::ONECAT_KV_FP8_E4M3
-    )
-}
-
-pub(in crate::qwen4_moe) fn run_qsa_union_or_fallback(
-    sess: &Session,
-    desc: &OnecatQsaSparseAttnDesc,
-    gate_ptr: DevicePtr,
-    kv_is_unscaled: bool,
-    stream: OnecatStream,
-) -> Result<bool> {
-    match ops_attn::qsa_sparse_prefill_union_d256_fp16(sess, desc, gate_ptr, stream) {
-        Ok(()) => Ok(true),
-        Err(_) if !kv_is_unscaled => {
-            ops_attn::qsa_sparse_attention(sess, desc, stream)?;
-            Ok(false)
-        }
-        Err(e) => Err(e),
-    }
-}
 
 impl Qwen4ExecView<'_> {
     /// Runs QSA sparse/dense/DCP attention + output gate + `o_proj` -> `self.scratch.d_hidden`
@@ -98,12 +73,6 @@ impl Qwen4ExecView<'_> {
             DevicePtr::null()
         };
         let kv_is_unscaled = !mtp.kv_arena.kv_codec_kind.has_scales();
-        let kv_supports_union_prefill = matches!(
-            mtp.kv_arena.kv_codec,
-            onecat_ops::OnecatKvCodec::ONECAT_KV_FP16
-                | onecat_ops::OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD
-                | onecat_ops::OnecatKvCodec::ONECAT_KV_FP8_E4M3
-        );
         let can_g4_dense = self.allow_global_bss_decode_kernels()
             && max_q_len <= 8
             && num_seqs <= 64
@@ -115,9 +84,20 @@ impl Qwen4ExecView<'_> {
         let can_union_prefill = num_tokens >= 32
             && sh.head_dim == 256
             && mtp.kv_arena.block_size == 16
-            && kv_supports_union_prefill
+            && qsa_kv_supports_union_prefill(mtp.kv_arena.kv_codec)
             && (sh.local_q_heads % (sh.local_kv_heads * 4)) == 0
             && sh.qsa_topk_num_pages <= 192;
+        let can_union_sparse_decode = qsa_union_sparse_decode_ok(
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            sh.head_dim,
+            mtp.kv_arena.block_size,
+            mtp.kv_arena.kv_codec,
+            sh.local_q_heads,
+            sh.local_kv_heads,
+            sh.qsa_topk_num_pages,
+        );
 
         let qsa_ptrs = TargetStepPtrs {
             token_ids: DevicePtr::null(),
@@ -289,6 +269,14 @@ impl Qwen4ExecView<'_> {
                 gate_fused = true;
             } else if can_union_prefill {
                 gate_fused = run_qsa_union_or_fallback(
+                    sess,
+                    &sparse_desc,
+                    gate_ptr,
+                    kv_is_unscaled,
+                    stream,
+                )?;
+            } else if can_union_sparse_decode {
+                gate_fused = run_qsa_sparse_decode_or_fallback(
                     sess,
                     &sparse_desc,
                     gate_ptr,
