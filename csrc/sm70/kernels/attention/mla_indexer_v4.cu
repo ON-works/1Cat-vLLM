@@ -6,6 +6,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "kernels/attention/mla_common.cuh"
+#include "comm/nvlink_comm_common.cuh"
 #include <atomic>
 
 namespace {
@@ -1042,8 +1043,18 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const int32_t page = desc->page_size_comp;
   if (desc->idx_heads == 4 && (q_layout == 0 || dcp_size <= 1) && !emit_bm &&
       page >= 8 && (page & (page - 1)) == 0 && desc->score_stride % 32 == 0) {
-    const Idx4Grid g =
-        idx4_grid(desc->num_rows, desc->score_stride / dcp_size + page);
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+        target_dev, stream, &stream_sms);
+    if (sms_st != ONECAT_OK) return sms_st;
+    if (stream_sms <= 0) {
+      onecat::detail::set_last_error(
+          "onecat_attn_mla_index_score_int8_dcp(h4): nonpositive stream SM count");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    const Idx4Grid g = idx4_grid(desc->num_rows,
+                                 desc->score_stride / dcp_size + page,
+                                 stream_sms);
     mla_index_score_int8_h4_kernel
         <<<dim3(static_cast<unsigned int>(g.gx),
                 static_cast<unsigned int>(g.gy)),

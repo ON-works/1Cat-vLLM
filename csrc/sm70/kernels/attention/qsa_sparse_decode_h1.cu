@@ -976,7 +976,7 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
       return ONECAT_ERR_INVALID_ARG;
     }
     const int32_t max_coop_ctas = std::min<int32_t>(128, stream_sms * 2);
-    const int32_t b1_coop_ctas = std::min<int32_t>(80, max_coop_ctas);
+    const int32_t b1_coop_ctas = std::min<int32_t>(stream_sms, max_coop_ctas);
     int32_t eff_splits = 1;
     if (total_groups <= max_coop_ctas) {
       eff_splits = (desc->num_seqs == 1)

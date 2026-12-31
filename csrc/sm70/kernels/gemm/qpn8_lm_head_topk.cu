@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp8_gemm_common.cuh"
+#include "comm/sm_wave_policy.cuh"
 
 namespace {
 
@@ -411,11 +412,17 @@ extern "C" OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
   }
   if (m == 0) return ONECAT_OK;
 
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
+  const int target_dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(target_dev);
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_lm_head_int8_qpn8_topk_sm70");
+  }
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_st =
+      onecat::comm::query_active_stream_sms(target_dev, stream, &stream_sms);
+  if (sms_st != ONECAT_OK) {
+    return sms_st;
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
@@ -434,8 +441,8 @@ extern "C" OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
             static_cast<const half*>(desc->scales_f16),
             static_cast<const half*>(desc->input), n, valid_n, m, k, desc->vocab_offset);
   } else {
-    const int num_ctas =
-        (n_tiles32 < kQpn8TopkGridX) ? n_tiles32 : kQpn8TopkGridX;
+    const int num_ctas = onecat::comm::persistent_wave_grid_x(
+        stream_sms, 4, kQpn8TopkGridX, n_tiles32);
     total_cands = num_ctas * 4;
     lm_head_int8_qpn8_topk_stage1_kernel<false>
         <<<dim3(num_ctas, row_tiles), 256, 0, cu_stream>>>(

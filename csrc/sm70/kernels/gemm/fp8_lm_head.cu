@@ -4,6 +4,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp8_gemm_common.cuh"
+#include "comm/sm_wave_policy.cuh"
 #include <atomic>
 
 namespace {
@@ -70,6 +71,7 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
   __shared__ int32_t s_best_i2[RowGroups * 8];
 
   const int bid = static_cast<int>(blockIdx.x);
+  const int gx = static_cast<int>(gridDim.x);
   const int row_tile_base = static_cast<int>(blockIdx.y) * (RowGroups * 8);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -100,7 +102,7 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
   const int safe_row =
       (row_tile_base + row < m) ? (row_tile_base + row) : (m - 1);
 
-  for (int tile32 = bid; tile32 < n_tiles32; tile32 += kQpn8LmGridX) {
+  for (int tile32 = bid; tile32 < n_tiles32; tile32 += gx) {
     const int col_base = tile32 * 32;
     const int c0_loc = quad * 8 + (((lane >> 1) & 1) << 1);
 
@@ -281,7 +283,7 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
           }
         }
       }
-      if (mg + 1 < RowGroups || tile32 + kQpn8LmGridX < n_tiles32) {
+      if (mg + 1 < RowGroups || tile32 + gx < n_tiles32) {
         __syncthreads();
       }
     }
@@ -297,6 +299,7 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
           g_qpn8_lm_part_val2[bid][out_row] = reg_b2;
           g_qpn8_lm_part_id2[bid][out_row] = reg_i2;
         }
+        for (int pad = bid + gx; pad < kQpn8LmGridX; pad += gx) { g_qpn8_lm_part_val[pad][out_row] = -3.402823466e+38f; g_qpn8_lm_part_id[pad][out_row] = 0x7fffffff; if constexpr (kTop2) { g_qpn8_lm_part_val2[pad][out_row] = -3.402823466e+38f; g_qpn8_lm_part_id2[pad][out_row] = 0x7fffffff; } }
       }
     }
   } else {
@@ -310,6 +313,7 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
           g_qpn8_lm_part_val2[bid][out_row] = s_best_v2[tid];
           g_qpn8_lm_part_id2[bid][out_row] = s_best_i2[tid];
         }
+        for (int pad = bid + gx; pad < kQpn8LmGridX; pad += gx) { g_qpn8_lm_part_val[pad][out_row] = -3.402823466e+38f; g_qpn8_lm_part_id[pad][out_row] = 0x7fffffff; if constexpr (kTop2) { g_qpn8_lm_part_val2[pad][out_row] = -3.402823466e+38f; g_qpn8_lm_part_id2[pad][out_row] = 0x7fffffff; } }
       }
     }
   }
@@ -668,6 +672,7 @@ void lm_head_int4_qpn4_argmax_stage1_kernel(
   __shared__ int32_t s_best_i4[kSmRows];
 
   const int bid = static_cast<int>(blockIdx.x);
+  const int gx = static_cast<int>(gridDim.x);
   const int row_tile_base = static_cast<int>(blockIdx.y) * (RowGroups * 8);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -704,7 +709,7 @@ void lm_head_int4_qpn4_argmax_stage1_kernel(
   const int safe_row =
       (row_tile_base + row < m) ? (row_tile_base + row) : (m - 1);
 
-  for (int tile32 = bid; tile32 < n_tiles32; tile32 += kQpn8LmGridX) {
+  for (int tile32 = bid; tile32 < n_tiles32; tile32 += gx) {
     const int col_base = tile32 * 32;
     const int c0_loc = quad * 8 + (((lane >> 1) & 1) << 1);
 
@@ -899,7 +904,7 @@ void lm_head_int4_qpn4_argmax_stage1_kernel(
           }
         }
       }
-      if (mg + 1 < RowGroups || tile32 + kQpn8LmGridX < n_tiles32) {
+      if (mg + 1 < RowGroups || tile32 + gx < n_tiles32) {
         __syncthreads();
       }
     }
@@ -919,6 +924,7 @@ void lm_head_int4_qpn4_argmax_stage1_kernel(
           g_qpn4_lm_part_val4[bid][out_row] = reg_b4;
           g_qpn4_lm_part_id4[bid][out_row] = reg_i4;
         }
+        for (int pad = bid + gx; pad < kQpn8LmGridX; pad += gx) { g_qpn8_lm_part_val[pad][out_row] = -3.402823466e+38f; g_qpn8_lm_part_id[pad][out_row] = 0x7fffffff; if constexpr (kTop2) { g_qpn8_lm_part_val2[pad][out_row] = -3.402823466e+38f; g_qpn8_lm_part_id2[pad][out_row] = 0x7fffffff; g_qpn4_lm_part_val3[pad][out_row] = -3.402823466e+38f; g_qpn4_lm_part_id3[pad][out_row] = 0x7fffffff; g_qpn4_lm_part_val4[pad][out_row] = -3.402823466e+38f; g_qpn4_lm_part_id4[pad][out_row] = 0x7fffffff; } }
       }
     }
   } else {
@@ -936,6 +942,7 @@ void lm_head_int4_qpn4_argmax_stage1_kernel(
           g_qpn4_lm_part_val4[bid][out_row] = s_best_v4[tid];
           g_qpn4_lm_part_id4[bid][out_row] = s_best_i4[tid];
         }
+        for (int pad = bid + gx; pad < kQpn8LmGridX; pad += gx) { g_qpn8_lm_part_val[pad][out_row] = -3.402823466e+38f; g_qpn8_lm_part_id[pad][out_row] = 0x7fffffff; if constexpr (kTop2) { g_qpn8_lm_part_val2[pad][out_row] = -3.402823466e+38f; g_qpn8_lm_part_id2[pad][out_row] = 0x7fffffff; g_qpn4_lm_part_val3[pad][out_row] = -3.402823466e+38f; g_qpn4_lm_part_id3[pad][out_row] = 0x7fffffff; g_qpn4_lm_part_val4[pad][out_row] = -3.402823466e+38f; g_qpn4_lm_part_id4[pad][out_row] = 0x7fffffff; } }
       }
     }
   }
@@ -1227,11 +1234,20 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
     onecat::detail::set_last_error(fn_name);
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
+  const int target_dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(target_dev);
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err, fn_name);
   }
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_st =
+      onecat::comm::query_active_stream_sms(target_dev, stream, &stream_sms);
+  if (sms_st != ONECAT_OK) {
+    return sms_st;
+  }
+  const unsigned int lm_gx = static_cast<unsigned int>(
+      onecat::comm::persistent_wave_grid_x(stream_sms, 4, kQpn8LmGridX,
+                                           n >> 5));
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const auto* cw = static_cast<const uint8_t*>(desc->codes);
   const auto* sc = static_cast<const half*>(desc->scales_f16);
@@ -1256,47 +1272,47 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
     } else if (k == 2048) {
       if constexpr (kInt4) {
         if (m <= 8) {
-          lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2048><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2048><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else if (m <= 16) {
-          lm_head_int4_qpn4_argmax_stage1_kernel<2, kTop2, 2048><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<2, kTop2, 2048><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else {
           const unsigned int gy = static_cast<unsigned int>((m + 31) / 32);
-          lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2048><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2048><<<dim3(lm_gx, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         }
       } else {
         if (m <= 8) {
-          lm_head_int8_qpn8_argmax_stage1_kernel<1, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int8_qpn8_argmax_stage1_kernel<1, kTop2><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else if (m <= 16) {
-          lm_head_int8_qpn8_argmax_stage1_kernel<2, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int8_qpn8_argmax_stage1_kernel<2, kTop2><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else {
           const unsigned int gy = static_cast<unsigned int>((m + 31) / 32);
-          lm_head_int8_qpn8_argmax_stage1_kernel<4, kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int8_qpn8_argmax_stage1_kernel<4, kTop2><<<dim3(lm_gx, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         }
       }
     } else if (k == 2560) {
       if constexpr (kInt4) {
         if (m <= 8) {
-          lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2560><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2560><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else if (m <= 16) {
-          lm_head_int4_qpn4_argmax_stage1_kernel<2, kTop2, 2560><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<2, kTop2, 2560><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else {
           const unsigned int gy = static_cast<unsigned int>((m + 31) / 32);
-          lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2560><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2560><<<dim3(lm_gx, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         }
       } else {
         const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
-        lm_head_int8_qpn8_generic_stage1_kernel<kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
+        lm_head_int8_qpn8_generic_stage1_kernel<kTop2><<<dim3(lm_gx, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
       }
     } else {
       if constexpr (kInt4) {
         const bool aligned16 = ((reinterpret_cast<uintptr_t>(ah) & 15u) == 0u);
         if (m <= 8 || !aligned16) {
           const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
-          lm_head_int4_qpn4_generic_stage1_kernel<1, kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
+          lm_head_int4_qpn4_generic_stage1_kernel<1, kTop2><<<dim3(lm_gx, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         } else if (m <= 16) {
-          lm_head_int4_qpn4_generic_stage1_kernel<2, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
+          lm_head_int4_qpn4_generic_stage1_kernel<2, kTop2><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         } else if (m <= 32) {
-          lm_head_int4_qpn4_tiled_stage1_kernel<32, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
+          lm_head_int4_qpn4_tiled_stage1_kernel<32, kTop2><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         } else {
           static std::atomic<uint32_t> qpn4_carve_mask{0u};
           const int dev_id = onecat::detail::unwrap_stream_device(stream);
@@ -1312,11 +1328,11 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
               qpn4_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
             }
           }
-          lm_head_int4_qpn4_tiled_stage1_kernel<64, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
+          lm_head_int4_qpn4_tiled_stage1_kernel<64, kTop2><<<dim3(lm_gx, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         }
       } else {
         const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
-        lm_head_int8_qpn8_generic_stage1_kernel<kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
+        lm_head_int8_qpn8_generic_stage1_kernel<kTop2><<<dim3(lm_gx, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
       }
     }
     OnecatStatus st = check_kernel_launch(fn_name);

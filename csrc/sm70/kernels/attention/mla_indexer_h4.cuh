@@ -238,8 +238,8 @@ struct Idx4Grid {
   int32_t rows, gx, gy;
 };
 
-inline Idx4Grid idx4_grid(int32_t num_rows, int32_t columns) {
-  constexpr int32_t kSms = 80;
+inline Idx4Grid idx4_grid(int32_t num_rows, int32_t columns, int32_t stream_sms) {
+  const int32_t kSms = std::max<int32_t>(1, stream_sms);
   const int32_t rounds = std::max(1, (columns + kIdx4Keys - 1) / kIdx4Keys);
   Idx4Grid best{2, 1, 1};
   int64_t least = INT64_MAX;

@@ -14,6 +14,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0B.
 
 #include "dcp_hmma_common.cuh"
+#include "comm/sm_wave_policy.cuh"
 
 namespace {
 
@@ -1314,7 +1315,8 @@ void ensure_q16_smem_carveout(int dev) {
 
 template <OnecatKvCodec kCodec>
 OnecatStatus dispatch_dcp_token_sparse_mqa(
-    const OnecatDcpTokenSparseMqaDesc* d, int dev, cudaStream_t cu_stream) {
+    const OnecatDcpTokenSparseMqaDesc* d, int dev, int32_t stream_sms,
+    cudaStream_t cu_stream) {
   constexpr int32_t kHeadDim = 256;
   const int32_t dcp_mask = d->dcp_size - 1;
   const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
@@ -1353,7 +1355,8 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
   int32_t num_splits = 1;
   const bool split_eligible =
       d->workspace != nullptr && d->workspace_bytes > 0 && d->num_tokens <= 64 &&
-      base_ctas < 80 && expected_owned >= 32 && (!use_q16 || d->top_k >= 256);
+      base_ctas < stream_sms && expected_owned >= 32 &&
+      (!use_q16 || d->top_k >= 256);
   if (split_eligible) {
     const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(d->workspace);
     const uintptr_t aligned_addr = (raw_addr + 15u) & ~static_cast<uintptr_t>(15u);
@@ -1370,9 +1373,10 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
     const int32_t target =
         use_q16
             ? ((d->num_tokens <= 16)
-                   ? std::max(1, std::min(32, 80 / std::max(1, d->num_tokens)))
-                   : ((d->num_tokens <= 20) ? 3 : 2))
-            : std::min(64, ceil_div(80, std::max(1, base_ctas)));
+                   ? std::max(1,
+                              std::min(32, stream_sms / std::max(1, d->num_tokens)))
+                   : ((d->num_tokens * 3 <= stream_sms) ? 3 : 2))
+            : std::min(64, ceil_div(stream_sms, std::max(1, base_ctas)));
     const int32_t by_tokens = std::max(1, expected_owned / 8);
     num_splits = std::max(
         1, std::min(std::min(target, by_tokens), std::min(by_ws, d->top_k)));
@@ -1471,19 +1475,14 @@ OnecatStatus onecat_attn_dcp_token_sparse_mqa(
                                       "onecat_attn_dcp_token_sparse_mqa");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  int32_t stream_sms = 0;
+  if (auto st = onecat::comm::query_active_stream_sms(dev, stream, &stream_sms); st != ONECAT_OK) return st;
 
   switch (desc->kv_codec) {
-    case ONECAT_KV_FP16:
-      return dispatch_dcp_token_sparse_mqa<ONECAT_KV_FP16>(desc, dev, cu_stream);
-    case ONECAT_KV_FP8_E4M3:
-      return dispatch_dcp_token_sparse_mqa<ONECAT_KV_FP8_E4M3>(desc, dev,
-                                                               cu_stream);
-    case ONECAT_KV_INT8_PER_TOKEN_HEAD:
-      return dispatch_dcp_token_sparse_mqa<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-          desc, dev, cu_stream);
-    case ONECAT_KV_TQ4_NC:
-      return dispatch_dcp_token_sparse_mqa<ONECAT_KV_TQ4_NC>(desc, dev,
-                                                             cu_stream);
+    case ONECAT_KV_FP16: return dispatch_dcp_token_sparse_mqa<ONECAT_KV_FP16>(desc, dev, stream_sms, cu_stream);
+    case ONECAT_KV_FP8_E4M3: return dispatch_dcp_token_sparse_mqa<ONECAT_KV_FP8_E4M3>(desc, dev, stream_sms, cu_stream);
+    case ONECAT_KV_INT8_PER_TOKEN_HEAD: return dispatch_dcp_token_sparse_mqa<ONECAT_KV_INT8_PER_TOKEN_HEAD>(desc, dev, stream_sms, cu_stream);
+    case ONECAT_KV_TQ4_NC: return dispatch_dcp_token_sparse_mqa<ONECAT_KV_TQ4_NC>(desc, dev, stream_sms, cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_attn_dcp_token_sparse_mqa: unsupported kv_codec "
