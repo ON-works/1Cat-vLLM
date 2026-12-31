@@ -79,6 +79,7 @@ pub(super) fn prepack_inkling2_moe_nvfp4(
                 layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
                 ..
             } = &moe.format
+            && (moe.swiglu_gate_cap > 0.0 || moe.swiglu_up_cap > 0.0)
             && moe.inter_local > 0
             && (moe.inter_local % 32) == 0
             && moe.num_experts > 0
@@ -103,14 +104,18 @@ pub(super) fn prepack_inkling2_moe_nvfp4(
         None
     };
     let ws_buf = tmp_ws.as_ref().unwrap_or(d_workspace);
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut seen: HashSet<(u64, u64, u64, u64, i32, i32)> = HashSet::new();
     let mut packed_layers = 0usize;
 
     for layer in layers.iter_mut() {
         if let Inkling2Mlp::Moe(moe) = &mut layer.mlp {
             let inter_local = moe.inter_local;
             let num_experts = moe.num_experts;
-            if inter_local <= 0 || (inter_local % 32) != 0 || num_experts <= 0 {
+            if (moe.swiglu_gate_cap <= 0.0 && moe.swiglu_up_cap <= 0.0)
+                || inter_local <= 0
+                || (inter_local % 32) != 0
+                || num_experts <= 0
+            {
                 continue;
             }
             if let Inkling2MoeFormat::Nvfp4 {
@@ -124,7 +129,14 @@ pub(super) fn prepack_inkling2_moe_nvfp4(
             } = &mut moe.format
                 && *layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW
             {
-                let ptr_key = (w13_codes.as_u64(), w2_codes.as_u64());
+                let ptr_key = (
+                    w13_codes.as_u64(),
+                    w13_scales.as_u64(),
+                    w2_codes.as_u64(),
+                    w2_scales.as_u64(),
+                    num_experts,
+                    inter_local,
+                );
                 if seen.insert(ptr_key) {
                     let e = num_experts as usize;
                     let inter = inter_local as usize;
@@ -587,7 +599,7 @@ impl Inkling2Rank {
                             intermediate_size: moe.inter_local,
                             swiglu_limit: moe.swiglu_limit,
                             layout: *layout,
-                            vec4_interleaved: false,
+                            vec4_interleaved: *vec4_interleaved,
                             ..Default::default()
                         },
                         stream,
